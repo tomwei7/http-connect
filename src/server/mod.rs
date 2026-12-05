@@ -451,11 +451,25 @@ async fn spawn_listener(
             let mut transport = quinn::TransportConfig::default();
             transport.max_concurrent_bidi_streams(256u32.into());
             transport.keep_alive_interval(Some(Duration::from_secs(20)));
+            transport.stream_receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024));
+            transport.receive_window(quinn::VarInt::MAX);
+            transport.send_window(16 * 1024 * 1024);
+            let mut ack_freq = quinn::AckFrequencyConfig::default();
+            ack_freq
+                .ack_eliciting_threshold(quinn::VarInt::from_u32(10))
+                .max_ack_delay(Some(Duration::from_millis(5)));
+            transport.ack_frequency_config(Some(ack_freq));
             let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
             server_cfg.transport_config(Arc::new(transport));
 
-            let endpoint = quinn::Endpoint::server(server_cfg, lcfg.listen)
-                .map_err(|e| Error::Http3(format!("failed to bind QUIC endpoint: {e}")))?;
+            let udp_sock = crate::transport::socket::bind_server_udp_for_quic(lcfg.listen)?;
+            let endpoint = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server_cfg),
+                udp_sock,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| Error::Http3(format!("failed to bind QUIC endpoint: {e}")))?;
             let bound = endpoint.local_addr()?;
 
             tasks.spawn(async move {

@@ -53,7 +53,7 @@ pub struct RelayOptions {
 impl Default for RelayOptions {
     fn default() -> Self {
         Self {
-            buffer_size: 16 * 1024,
+            buffer_size: 64 * 1024,
             idle_timeout: Duration::from_secs(300),
         }
     }

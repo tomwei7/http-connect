@@ -87,6 +87,14 @@ impl H3Pool {
         }
         let max_bidi = (upstream.pool.max_streams_per_conn as u32).max(16);
         transport.max_concurrent_bidi_streams(max_bidi.into());
+        transport.stream_receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024));
+        transport.receive_window(quinn::VarInt::MAX);
+        transport.send_window(16 * 1024 * 1024);
+        let mut ack_freq = quinn::AckFrequencyConfig::default();
+        ack_freq
+            .ack_eliciting_threshold(quinn::VarInt::from_u32(10))
+            .max_ack_delay(Some(std::time::Duration::from_millis(5)));
+        transport.ack_frequency_config(Some(ack_freq));
 
         let mut quic_client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
         quic_client_config.transport_config(Arc::new(transport));
@@ -192,6 +200,19 @@ impl H3Pool {
             }
             true
         });
+
+        let target_min = self
+            .upstream
+            .pool
+            .min_connections
+            .min(self.upstream.pool.max_connections);
+        if guard.len() < target_min
+            && guard
+                .iter()
+                .all(|e| e.active_streams.load(Ordering::Relaxed) > 0)
+        {
+            return None;
+        }
 
         guard
             .iter()

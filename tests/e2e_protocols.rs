@@ -64,6 +64,7 @@ fn make_upstream(
         headers: BTreeMap::from([("X-Client-Test".into(), "http-connect".into())]),
         tls,
         pool: PoolConfig {
+            min_connections: 1,
             max_connections: 2,
             max_streams_per_conn: 64,
             keepalive_interval: Duration::from_secs(10),

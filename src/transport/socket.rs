@@ -162,8 +162,10 @@ pub async fn resolve_host_port(host_port: &str, timeout: Duration) -> Result<Vec
     Ok(addrs)
 }
 
+const QUIC_UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
+
 /// Creates a bound nonblocking `std::net::UdpSocket` tagged with `SO_MARK` / `SO_BINDTODEVICE`,
-/// suitable for passing into `quinn::Endpoint::new(...)` for HTTP/3 QUIC connections.
+/// tuned with larger UDP buffers for high-throughput QUIC/HTTP3 connections.
 pub fn bind_udp_for_quic(remote_is_v6: bool, opts: &SocketOptions) -> Result<std::net::UdpSocket> {
     let (domain, bind_addr) = if remote_is_v6 {
         (
@@ -178,7 +180,25 @@ pub fn bind_udp_for_quic(remote_is_v6: bool, opts: &SocketOptions) -> Result<std
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
+    let _ = socket.set_recv_buffer_size(QUIC_UDP_BUF_BYTES);
+    let _ = socket.set_send_buffer_size(QUIC_UDP_BUF_BYTES);
     apply_common_linux_opts(&socket, opts)?;
     socket.bind(&bind_addr.into())?;
+    Ok(socket.into())
+}
+
+/// Creates a bound nonblocking `std::net::UdpSocket` for `hc-server` QUIC/HTTP3 listeners
+/// with enlarged UDP send/recv buffers to prevent packet drops under multi-stream bursts.
+pub fn bind_server_udp_for_quic(listen: SocketAddr) -> Result<std::net::UdpSocket> {
+    let domain = match listen {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    let _ = socket.set_recv_buffer_size(QUIC_UDP_BUF_BYTES);
+    let _ = socket.set_send_buffer_size(QUIC_UDP_BUF_BYTES);
+    socket.bind(&listen.into())?;
     Ok(socket.into())
 }

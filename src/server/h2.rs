@@ -74,8 +74,9 @@ pub async fn handle_h2_connection<S>(
     let handshake_res = tokio::time::timeout(
         ctx.handshake_timeout,
         h2::server::Builder::new()
-            .initial_window_size(1024 * 1024)
-            .initial_connection_window_size(2 * 1024 * 1024)
+            .max_frame_size(64 * 1024)
+            .initial_window_size(4 * 1024 * 1024)
+            .initial_connection_window_size(16 * 1024 * 1024)
             .max_concurrent_streams(256)
             .handshake(io),
     )

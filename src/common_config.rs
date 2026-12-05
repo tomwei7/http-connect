@@ -86,7 +86,7 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             idle_timeout: Duration::from_secs(300),
-            buffer_size: 16 * 1024,
+            buffer_size: 64 * 1024,
             shutdown_grace: Duration::from_secs(10),
         }
     }

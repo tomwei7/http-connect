@@ -180,6 +180,21 @@ impl H2Pool {
             true
         });
 
+        // If configured to stripe across `min_connections` and all current connections are busy,
+        // signal caller to dial an additional connection up to `min_connections`.
+        let target_min = self
+            .upstream
+            .pool
+            .min_connections
+            .min(self.upstream.pool.max_connections);
+        if guard.len() < target_min
+            && guard
+                .iter()
+                .all(|e| e.active_streams.load(Ordering::Relaxed) > 0)
+        {
+            return None;
+        }
+
         // Pick the usable connection with the fewest active streams (spreads load evenly).
         guard
             .iter()
@@ -285,8 +300,9 @@ impl H2Pool {
             let (send_req, mut conn) = tokio::time::timeout(
                 self.upstream.connect_timeout,
                 h2::client::Builder::new()
-                    .initial_window_size(1024 * 1024)
-                    .initial_connection_window_size(2 * 1024 * 1024)
+                    .max_frame_size(64 * 1024)
+                    .initial_window_size(4 * 1024 * 1024)
+                    .initial_connection_window_size(16 * 1024 * 1024)
                     .handshake(tls),
             )
             .await
@@ -301,8 +317,9 @@ impl H2Pool {
             let (send_req, mut conn) = tokio::time::timeout(
                 self.upstream.connect_timeout,
                 h2::client::Builder::new()
-                    .initial_window_size(1024 * 1024)
-                    .initial_connection_window_size(2 * 1024 * 1024)
+                    .max_frame_size(64 * 1024)
+                    .initial_window_size(4 * 1024 * 1024)
+                    .initial_connection_window_size(16 * 1024 * 1024)
                     .handshake(tcp),
             )
             .await

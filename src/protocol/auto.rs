@@ -49,8 +49,9 @@ pub async fn connect_auto_tls(
         let (send_req, conn) = tokio::time::timeout(
             upstream.connect_timeout,
             h2::client::Builder::new()
-                .initial_window_size(1024 * 1024)
-                .initial_connection_window_size(2 * 1024 * 1024)
+                .max_frame_size(64 * 1024)
+                .initial_window_size(4 * 1024 * 1024)
+                .initial_connection_window_size(16 * 1024 * 1024)
                 .handshake(tls_stream),
         )
         .await

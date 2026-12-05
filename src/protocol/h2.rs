@@ -2,7 +2,7 @@ use crate::common_config::BasicAuthConfig;
 use crate::error::{Error, Result};
 use crate::protocol::headers::encode_basic_auth;
 use crate::target::TargetAddr;
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use http::header::{HeaderName, HeaderValue, PROXY_AUTHORIZATION};
 use http::{Method, Request, Uri};
 use std::collections::BTreeMap;
@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+const H2_RESERVE_CHUNK: usize = 256 * 1024;
+const H2_SLAB_CAPACITY: usize = 256 * 1024;
 
 /// RAII guard that decrements a pool's active stream counter when dropped.
 #[derive(Debug)]
@@ -38,6 +41,7 @@ pub struct H2TunnelStream {
     recv: h2::RecvStream,
     recv_buf: Bytes,
     send: h2::SendStream<Bytes>,
+    write_slab: BytesMut,
     shutdown_sent: bool,
     _guard: Option<StreamCounterGuard>,
 }
@@ -52,9 +56,18 @@ impl H2TunnelStream {
             recv,
             recv_buf: Bytes::new(),
             send,
+            write_slab: BytesMut::with_capacity(H2_SLAB_CAPACITY),
             shutdown_sent: false,
             _guard: guard,
         }
+    }
+
+    fn freeze_slice(&mut self, data: &[u8]) -> Bytes {
+        if self.write_slab.capacity() < data.len() {
+            self.write_slab = BytesMut::with_capacity(H2_SLAB_CAPACITY.max(data.len()));
+        }
+        self.write_slab.extend_from_slice(data);
+        self.write_slab.split().freeze()
     }
 }
 
@@ -100,11 +113,18 @@ impl AsyncWrite for H2TunnelStream {
             return Poll::Ready(Ok(0));
         }
 
-        let want = buf.len().min(64 * 1024);
-        if self.send.capacity() == 0 {
-            self.send.reserve_capacity(want);
+        let avail = self.send.capacity();
+        if avail > 0 {
+            let n = avail.min(buf.len());
+            let payload = self.freeze_slice(&buf[..n]);
+            self.send
+                .send_data(payload, false)
+                .map_err(|e| io::Error::other(format!("h2 send_data error: {e}")))?;
+            return Poll::Ready(Ok(n));
         }
 
+        let reserve = buf.len().max(H2_RESERVE_CHUNK);
+        self.send.reserve_capacity(reserve);
         match self.send.poll_capacity(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
@@ -117,11 +137,12 @@ impl AsyncWrite for H2TunnelStream {
             Poll::Ready(Some(Ok(cap))) => {
                 let n = cap.min(buf.len());
                 if n == 0 {
-                    self.send.reserve_capacity(want);
+                    self.send.reserve_capacity(reserve);
                     return Poll::Pending;
                 }
+                let payload = self.freeze_slice(&buf[..n]);
                 self.send
-                    .send_data(Bytes::copy_from_slice(&buf[..n]), false)
+                    .send_data(payload, false)
                     .map_err(|e| io::Error::other(format!("h2 send_data error: {e}")))?;
                 Poll::Ready(Ok(n))
             }

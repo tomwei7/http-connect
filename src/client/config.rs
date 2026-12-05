@@ -252,6 +252,8 @@ fn default_connect_timeout() -> Duration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PoolConfig {
+    /// Target minimum number of underlying multiplexed H2/H3 connections to stripe streams across.
+    pub min_connections: usize,
     pub max_connections: usize,
     pub max_streams_per_conn: usize,
     #[serde(with = "humantime_serde")]
@@ -263,6 +265,7 @@ pub struct PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
+            min_connections: 1,
             max_connections: 4,
             max_streams_per_conn: 100,
             keepalive_interval: Duration::from_secs(20),
@@ -496,9 +499,13 @@ impl UpstreamsConfig {
                     u.name
                 )));
             }
-            if u.pool.max_connections == 0 || u.pool.max_streams_per_conn == 0 {
+            if u.pool.min_connections == 0
+                || u.pool.max_connections == 0
+                || u.pool.min_connections > u.pool.max_connections
+                || u.pool.max_streams_per_conn == 0
+            {
                 return Err(Error::Config(format!(
-                    "upstream '{}' pool limits must be >= 1",
+                    "upstream '{}' pool limits must satisfy 1 <= min_connections <= max_connections and max_streams_per_conn >= 1",
                     u.name
                 )));
             }
