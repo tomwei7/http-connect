@@ -1,0 +1,59 @@
+[package]
+name = "http-connect"
+version = "0.1.0"
+edition = "2024"
+description = "Linux transparent TCP proxy client (hc-client) and HTTP/1.x, HTTP/2, HTTP/3 CONNECT proxy server (hc-server)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "http_connect"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hc-client"
+path = "src/bin/hc-client.rs"
+
+[[bin]]
+name = "hc-server"
+path = "src/bin/hc-server.rs"
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+axum = { version = "0.8", features = ["json", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+dashmap = "6"
+futures-util = "0.3"
+h2 = "0.4"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+httparse = "1"
+humantime-serde = "1"
+ipnet = { version = "2", features = ["serde"] }
+libc = "0.2"
+notify = "8"
+prometheus-client = "0.23"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.5", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"

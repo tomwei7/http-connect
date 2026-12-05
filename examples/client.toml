@@ -1,0 +1,61 @@
+# hc-client main configuration (loaded once at startup)
+# Note: in TOML, top-level keys like `upstreams_file` must appear before the first [section].
+
+# Point to an external upstreams TOML file to enable dynamic hot reload
+# (via file watch, SIGHUP, or POST /api/reload).
+# If you instead define inline [[upstreams]] in this file, dynamic reload is disabled.
+upstreams_file = "./upstreams.toml"
+
+[log]
+level = "info"                    # trace | debug | info | warn | error
+format = "pretty"                 # pretty | json
+
+[reload]
+watch_file = true
+debounce = "300ms"
+
+[admin]
+enabled = true
+listen = "127.0.0.1:9090"
+dashboard = true                  # GET /
+metrics = true                    # GET /metrics (Prometheus / OpenMetrics)
+# auth_token = "change-me"        # Optional Bearer token for /api/*
+
+[audit]
+enabled = true
+path = "./logs/client-audit.jsonl"
+max_size_mb = 100
+max_backups = 5
+buffer_size = 4096
+recent_capacity = 500
+
+[relay]
+idle_timeout = "5m"
+buffer_size = 16384
+shutdown_grace = "10s"
+
+# Optional automatic iptables/ip6tables management (default: disabled).
+# Intercepts ONLY PREROUTING inbound TCP traffic whose destination is NOT the local host
+# (-m addrtype --dst-type LOCAL -j RETURN).
+[iptables]
+enabled = false
+dry_run = false
+cleanup_on_exit = true
+chain_prefix = "HTTP_CONNECT"
+in_interfaces = []                # e.g. ["eth1", "br0"]; empty = all interfaces
+bypass_cidrs = []                 # e.g. ["10.0.0.0/8", "192.168.0.0/16"]
+bypass_fwmark = 0x1               # must match upstream fwmark to prevent routing loops
+tproxy_mark = 0x10
+tproxy_route_table = 100
+
+[[inbounds]]
+name = "tproxy-v4"
+mode = "tproxy"                   # redirect | tproxy
+listen = "0.0.0.0:12345"
+reuse_port = true
+
+  [inbounds.sniff]
+  enabled = true
+  timeout = "150ms"
+  max_bytes = 4096
+  protocols = ["tls", "http"]

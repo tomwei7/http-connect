@@ -1,0 +1,63 @@
+# hc-server configuration (HTTP/1.x, HTTPS/1.x, HTTP/2, H2C, HTTP/3 CONNECT server)
+
+[log]
+level = "info"
+format = "pretty"
+
+[admin]
+enabled = true
+listen = "127.0.0.1:9091"
+dashboard = true
+metrics = true
+# auth_token = "change-me"
+
+[audit]
+enabled = true
+path = "./logs/server-audit.jsonl"
+max_size_mb = 100
+max_backups = 5
+
+[relay]
+idle_timeout = "5m"
+buffer_size = 16384
+shutdown_grace = "10s"
+
+[outbound]
+connect_timeout = "10s"
+# fwmark = 0x2
+# interface = "eth0"
+
+[auth]
+required = true
+realm = "hc-server"
+
+[[auth.users]]
+username = "alice"
+password = "secret"
+
+[acl]
+deny_private_ips = true
+# allow_ports = [80, 443]
+deny_ports = [25]
+# deny_cidrs = ["169.254.169.254/32"]
+# deny_domains = ["*.internal.local"]
+
+# Serves BOTH HTTPS/1.1 and HTTP/2 on TCP :8443 via TLS ALPN ["h2", "http/1.1"]
+[[listeners]]
+name = "https-tcp"
+protocol = "https"                # http1 | h2c | https | http2 | http3
+listen = "0.0.0.0:8443"
+  [listeners.tls]
+  cert = "/etc/http-connect/server.pem"
+  key = "/etc/http-connect/server.key"
+  # client_ca_cert = "/etc/http-connect/ca.pem"  # Uncomment to require mTLS
+
+# Serves HTTP/3 (QUIC) on UDP :8443 (can share the same port number as TCP!)
+[[listeners]]
+name = "http3-quic"
+protocol = "http3"
+listen = "0.0.0.0:8443"
+  [listeners.tls]
+  cert = "/etc/http-connect/server.pem"
+  key = "/etc/http-connect/server.key"
+  # client_ca_cert = "/etc/http-connect/ca.pem"

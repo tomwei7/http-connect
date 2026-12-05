@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>http-connect Dashboard</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #131a2e;
+    --panel-2: #19223b;
+    --border: #253256;
+    --text: #e6ecf8;
+    --muted: #8b9bc0;
+    --accent: #4f8cff;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a855f7;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 24px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 17px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .badge.ok { border-color: rgba(34,197,94,.45); color: #86efac; background: rgba(34,197,94,.12); }
+  .badge.warn { border-color: rgba(245,158,11,.45); color: #fcd34d; background: rgba(245,158,11,.12); }
+  .badge.err { border-color: rgba(239,68,68,.45); color: #fca5a5; background: rgba(239,68,68,.12); }
+  .badge.info { border-color: rgba(79,140,255,.45); color: #93c5fd; background: rgba(79,140,255,.12); }
+  .header-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  button, a.btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    transition: border-color .15s, background .15s;
+  }
+  button:hover:not(:disabled), a.btn:hover { border-color: var(--accent); background: #202d4f; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: rgba(79,140,255,.18); border-color: rgba(79,140,255,.6); color: #bfdbfe; }
+  button.danger { background: rgba(239,68,68,.12); border-color: rgba(239,68,68,.45); color: #fca5a5; padding: 3px 8px; font-size: 12px; }
+  main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 48px; display: flex; flex-direction: column; gap: 20px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .kpi-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .kpi-sub { color: var(--muted); font-size: 12px; margin-top: 4px; font-family: var(--mono); }
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .section-title { font-size: 15px; font-weight: 700; }
+  .chart-wrap { width: 100%; height: 210px; position: relative; }
+  canvas { width: 100%; height: 100%; display: block; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+  input.search {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 6px 10px;
+    border-radius: 7px;
+    min-width: 220px;
+    font-size: 13px;
+  }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid rgba(37,50,86,.65); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  td.mono { font-family: var(--mono); font-size: 12px; }
+  .empty { text-align: center; color: var(--muted); padding: 24px !important; }
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    padding: 10px 16px;
+    border-radius: 9px;
+    background: var(--panel-2);
+    border: 1px solid var(--accent);
+    box-shadow: 0 10px 30px rgba(0,0,0,.45);
+    display: none;
+    z-index: 100;
+    max-width: 460px;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>http-connect</span>
+    <span id="role-badge" class="badge info">loading...</span>
+    <span id="stream-badge" class="badge warn">connecting</span>
+    <span id="uptime-badge" class="badge">uptime: --</span>
+  </div>
+  <div class="header-actions">
+    <span id="reload-badge" class="badge hidden"></span>
+    <button id="reload-btn" class="primary hidden" onclick="triggerReload()">Reload Upstreams</button>
+    <a class="btn" href="/metrics" target="_blank">Prometheus /metrics</a>
+    <button onclick="setAuthToken()">Auth Token</button>
+  </div>
+</header>
+
+<main>
+  <section class="grid-4">
+    <div class="card">
+      <div class="kpi-label">Active Connections</div>
+      <div class="kpi-val" id="kpi-active">0</div>
+      <div class="kpi-sub" id="kpi-listeners">listeners: --</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Total Connections</div>
+      <div class="kpi-val" id="kpi-total">0</div>
+      <div class="kpi-sub" id="kpi-audit-dropped">audit dropped: 0</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Upload (TX)</div>
+      <div class="kpi-val" id="kpi-tx-rate">0 B/s</div>
+      <div class="kpi-sub" id="kpi-tx-total">total: 0 B</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Download (RX)</div>
+      <div class="kpi-val" id="kpi-rx-rate">0 B/s</div>
+      <div class="kpi-sub" id="kpi-rx-total">total: 0 B</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <div class="section-title">Live Throughput (Last 60s)</div>
+      <div class="legend">
+        <span><span class="dot" style="background:#4f8cff"></span>TX (Upload)</span>
+        <span><span class="dot" style="background:#22c55e"></span>RX (Download)</span>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <canvas id="rate-chart"></canvas>
+    </div>
+  </section>
+
+  <section class="card hidden" id="upstreams-section">
+    <div class="section-head">
+      <div class="section-title">Upstreams &amp; Multiplexing Pools</div>
+      <div class="kpi-sub" id="upstreams-source"></div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Address</th>
+            <th>Protocol</th>
+            <th>Health</th>
+            <th>Weight</th>
+            <th>Active</th>
+            <th>Pool Conns / Streams</th>
+            <th>OK / Err</th>
+            <th>Avg Handshake</th>
+          </tr>
+        </thead>
+        <tbody id="upstreams-tbody">
+          <tr><td colspan="9" class="empty">No upstreams</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <div class="section-title">Active Connections</div>
+      <input class="search" id="conn-filter" placeholder="Filter client, target, SNI, upstream..." oninput="renderConnections()" />
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Inbound</th>
+            <th>Client</th>
+            <th>Target (SNI / Orig)</th>
+            <th>Upstream / User</th>
+            <th>Proto</th>
+            <th>Duration</th>
+            <th>TX / RX</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="conns-tbody">
+          <tr><td colspan="9" class="empty">No active connections</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <div class="section-title">Recent Audit Events</div>
+      <input class="search" id="audit-filter" placeholder="Filter event, target, status..." oninput="renderAudit()" />
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time (UTC)</th>
+            <th>Event</th>
+            <th>Client</th>
+            <th>Target</th>
+            <th>Upstream / User</th>
+            <th>Proto</th>
+            <th>Status</th>
+            <th>Duration</th>
+            <th>TX / RX</th>
+          </tr>
+        </thead>
+        <tbody id="audit-tbody">
+          <tr><td colspan="9" class="empty">No audit events recorded yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let authToken = localStorage.getItem('hc_admin_token') || '';
+let latestConns = [];
+let latestAudit = [];
+let rateHistory = [];
+let pollTimer = null;
+
+function authHeaders() {
+  const h = {};
+  if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+  return h;
+}
+
+function setAuthToken() {
+  const val = prompt('Enter Bearer auth_token (leave empty to clear):', authToken);
+  if (val !== null) {
+    authToken = val.trim();
+    localStorage.setItem('hc_admin_token', authToken);
+    refreshAll();
+    connectEvents();
+  }
+}
+
+function showToast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? '#ef4444' : '#22c55e';
+  el.style.display = 'block';
+  clearTimeout(window._toastT);
+  window._toastT = setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+
+function fmtBytes(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KiB';
+  if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MiB';
+  return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GiB';
+}
+
+function fmtRate(bps) { return fmtBytes(bps) + '/s'; }
+
+function fmtDuration(ms) {
+  if (ms < 1000) return ms + ' ms';
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + 'm ' + (s % 60) + 's';
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+
+async function apiFetch(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
+  if (res.status === 401) {
+    document.getElementById('stream-badge').className = 'badge err';
+    document.getElementById('stream-badge').textContent = 'auth required';
+    throw new Error('Unauthorized (set Bearer Auth Token)');
+  }
+  return res;
+}
+
+function applyOverview(ov) {
+  document.getElementById('role-badge').textContent = ov.role;
+  document.getElementById('uptime-badge').textContent = 'uptime: ' + fmtDuration(ov.uptime_secs * 1000);
+  document.getElementById('kpi-active').textContent = ov.active_connections;
+  document.getElementById('kpi-total').textContent = ov.total_connections;
+  document.getElementById('kpi-tx-rate').textContent = fmtRate(ov.tx_bps);
+  document.getElementById('kpi-rx-rate').textContent = fmtRate(ov.rx_bps);
+  document.getElementById('kpi-tx-total').textContent = 'total: ' + fmtBytes(ov.total_tx);
+  document.getElementById('kpi-rx-total').textContent = 'total: ' + fmtBytes(ov.total_rx);
+  document.getElementById('kpi-audit-dropped').textContent = 'audit dropped: ' + ov.audit_dropped;
+  document.getElementById('kpi-listeners').textContent = 'listeners: ' + (ov.listeners || []).join(', ');
+
+  if (ov.reload) {
+    const rb = document.getElementById('reload-badge');
+    const btn = document.getElementById('reload-btn');
+    rb.classList.remove('hidden');
+    btn.classList.remove('hidden');
+    if (ov.reload.reloadable) {
+      rb.className = ov.reload.last_error ? 'badge err' : 'badge ok';
+      rb.textContent = ov.reload.last_error
+        ? 'reload error (v' + ov.reload.version + ')'
+        : 'upstreams v' + ov.reload.version + ' (hot-reload)';
+      btn.disabled = false;
+      btn.title = 'Reload external upstreams file: ' + ov.reload.source;
+    } else {
+      rb.className = 'badge warn';
+      rb.textContent = 'reload disabled (inline upstreams)';
+      btn.disabled = true;
+      btn.title = 'Inline upstreams cannot be reloaded; configure upstreams_file to enable hot reload';
+    }
+    document.getElementById('upstreams-source').textContent = 'source: ' + ov.reload.source;
+  }
+
+  if (Array.isArray(ov.rate_history)) {
+    rateHistory = ov.rate_history;
+    drawChart();
+  }
+}
+
+function renderUpstreams(list) {
+  const sec = document.getElementById('upstreams-section');
+  if (!Array.isArray(list) || list.length === 0) {
+    sec.classList.add('hidden');
+    return;
+  }
+  sec.classList.remove('hidden');
+  const tbody = document.getElementById('upstreams-tbody');
+  tbody.innerHTML = list.map(u => `
+    <tr>
+      <td><strong>${esc(u.name)}</strong></td>
+      <td class="mono">${esc(u.address)}</td>
+      <td><span class="badge info">${esc(u.protocol)}</span></td>
+      <td><span class="badge ${u.healthy ? 'ok' : 'err'}">${u.healthy ? 'healthy' : 'circuit-open (' + u.consecutive_failures + ')'}</span></td>
+      <td class="mono">${u.weight}</td>
+      <td class="mono">${u.active_connections}</td>
+      <td class="mono">${u.pool.active_connections} / ${u.pool.active_streams}</td>
+      <td class="mono">${u.total_ok} / ${u.total_err}</td>
+      <td class="mono">${u.avg_latency_ms} ms</td>
+    </tr>
+  `).join('');
+}
+
+function renderConnections() {
+  const q = document.getElementById('conn-filter').value.trim().toLowerCase();
+  const filtered = latestConns.filter(c => !q || JSON.stringify(c).toLowerCase().includes(q));
+  const tbody = document.getElementById('conns-tbody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="9" class="empty">No active connections</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered.map(c => {
+    const extra = c.sniffed_host ? ` <span class="badge info">SNI/Host</span>` : '';
+    const peerRole = c.upstream || c.username || '-';
+    return `
+      <tr>
+        <td class="mono">#${c.id}</td>
+        <td>${esc(c.inbound)} <span class="badge">${esc(c.mode)}</span></td>
+        <td class="mono">${esc(c.client_addr)}</td>
+        <td class="mono">${esc(c.target)}${extra}</td>
+        <td class="mono">${esc(peerRole)}</td>
+        <td><span class="badge info">${esc(c.protocol)}</span></td>
+        <td class="mono">${fmtDuration(c.duration_ms)}</td>
+        <td class="mono">${fmtBytes(c.bytes_tx)} / ${fmtBytes(c.bytes_rx)}</td>
+        <td><button class="danger" onclick="disconnectConn(${c.id})">Disconnect</button></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderAudit() {
+  const q = document.getElementById('audit-filter').value.trim().toLowerCase();
+  const filtered = latestAudit.filter(a => !q || JSON.stringify(a).toLowerCase().includes(q));
+  const tbody = document.getElementById('audit-tbody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="9" class="empty">No audit events recorded yet</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered.slice(0, 100).map(a => {
+    const stClass = a.status === 'ok' ? 'ok' : (a.status === 'terminated' ? 'warn' : 'err');
+    const peerRole = a.upstream || a.username || '-';
+    const txrx = (a.bytes_tx != null || a.bytes_rx != null)
+      ? `${fmtBytes(a.bytes_tx || 0)} / ${fmtBytes(a.bytes_rx || 0)}`
+      : '-';
+    return `
+      <tr>
+        <td class="mono">${esc((a.ts || '').replace('T', ' ').replace('Z', ''))}</td>
+        <td class="mono">${esc(a.event)}</td>
+        <td class="mono">${esc(a.client_addr || '-')}</td>
+        <td class="mono" title="${esc(a.error || '')}">${esc(a.target || '-')}</td>
+        <td class="mono">${esc(peerRole)}</td>
+        <td>${a.protocol ? '<span class="badge info">' + esc(a.protocol) + '</span>' : '-'}</td>
+        <td><span class="badge ${stClass}" title="${esc(a.error || '')}">${esc(a.status)}</span></td>
+        <td class="mono">${a.duration_ms != null ? fmtDuration(a.duration_ms) : '-'}</td>
+        <td class="mono">${txrx}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function drawChart() {
+  const canvas = document.getElementById('rate-chart');
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (!w || !h) return;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  const pad = { top: 14, right: 14, bottom: 24, left: 68 };
+  const cw = w - pad.left - pad.right;
+  const ch = h - pad.top - pad.bottom;
+
+  let maxVal = 1024;
+  for (const s of rateHistory) {
+    if (s.tx_bps > maxVal) maxVal = s.tx_bps;
+    if (s.rx_bps > maxVal) maxVal = s.rx_bps;
+  }
+  maxVal = Math.ceil(maxVal * 1.15);
+
+  ctx.strokeStyle = 'rgba(37,50,86,0.7)';
+  ctx.fillStyle = '#8b9bc0';
+  ctx.font = '11px ui-monospace, monospace';
+  ctx.lineWidth = 1;
+
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.top + (ch * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + cw, y);
+    ctx.stroke();
+    const labelVal = Math.round(maxVal * (1 - i / 4));
+    ctx.fillText(fmtRate(labelVal), 4, y + 4);
+  }
+
+  if (rateHistory.length < 2) return;
+
+  function plotSeries(key, color, fill) {
+    ctx.beginPath();
+    rateHistory.forEach((s, idx) => {
+      const x = pad.left + (cw * idx) / Math.max(rateHistory.length - 1, 1);
+      const y = pad.top + ch - (ch * (s[key] || 0)) / maxVal;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.lineTo(pad.left + cw, pad.top + ch);
+    ctx.lineTo(pad.left, pad.top + ch);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+
+  plotSeries('rx_bps', '#22c55e', 'rgba(34,197,94,0.12)');
+  plotSeries('tx_bps', '#4f8cff', 'rgba(79,140,255,0.14)');
+}
+
+async function disconnectConn(id) {
+  try {
+    const res = await apiFetch('/api/connections/' + id, { method: 'DELETE' });
+    if (res.ok) {
+      showToast('Disconnected connection #' + id, false);
+      refreshAll();
+    } else {
+      showToast('Failed to disconnect #' + id, true);
+    }
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+async function triggerReload() {
+  try {
+    const res = await apiFetch('/api/reload', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+      showToast('Upstreams reloaded -> v' + data.version, false);
+      refreshAll();
+    } else {
+      showToast('Reload failed: ' + (data.error || res.statusText), true);
+    }
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+async function refreshAll() {
+  try {
+    const [ovRes, cRes, uRes, aRes] = await Promise.all([
+      apiFetch('/api/overview'),
+      apiFetch('/api/connections'),
+      apiFetch('/api/upstreams'),
+      apiFetch('/api/audit/recent?limit=100')
+    ]);
+    if (ovRes.ok) applyOverview(await ovRes.json());
+    if (cRes.ok) { latestConns = await cRes.json(); renderConnections(); }
+    if (uRes.ok) renderUpstreams(await uRes.json());
+    if (aRes.ok) { latestAudit = await aRes.json(); renderAudit(); }
+    document.getElementById('stream-badge').className = 'badge ok';
+    document.getElementById('stream-badge').textContent = 'live';
+  } catch (e) {
+    console.warn(e);
+  }
+}
+
+function connectEvents() {
+  if (window._es) { window._es.close(); window._es = null; }
+  clearInterval(pollTimer);
+  // EventSource cannot attach custom Authorization headers cleanly; fall back to 1.5s polling when auth_token is used.
+  if (authToken) {
+    pollTimer = setInterval(refreshAll, 1500);
+    return;
+  }
+  const es = new EventSource('/api/events');
+  window._es = es;
+  es.onopen = () => {
+    document.getElementById('stream-badge').className = 'badge ok';
+    document.getElementById('stream-badge').textContent = 'live (SSE)';
+  };
+  es.onmessage = (ev) => {
+    try {
+      const snap = JSON.parse(ev.data);
+      if (snap.overview) applyOverview(snap.overview);
+      if (snap.connections) { latestConns = snap.connections; renderConnections(); }
+      if (snap.upstreams) renderUpstreams(snap.upstreams);
+      if (snap.audit) { latestAudit = snap.audit; renderAudit(); }
+    } catch (_) {}
+  };
+  es.onerror = () => {
+    document.getElementById('stream-badge').className = 'badge warn';
+    document.getElementById('stream-badge').textContent = 'reconnecting';
+  };
+}
+
+window.addEventListener('resize', drawChart);
+refreshAll();
+connectEvents();
+</script>
+</body>
+</html>
