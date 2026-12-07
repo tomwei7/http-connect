@@ -283,6 +283,7 @@ fn make_mgr(
                 keepalive_interval: Duration::from_secs(20),
                 idle_timeout: Duration::from_secs(120),
             },
+            health_check: None,
         }],
     };
     Arc::new(UpstreamManager::from_config(&cfg).unwrap())

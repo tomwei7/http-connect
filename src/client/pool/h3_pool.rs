@@ -371,6 +371,83 @@ impl H3Pool {
             last_used: std::sync::Mutex::new(Instant::now()),
         }))
     }
+
+    /// Performs an isolated QUIC/TLS 1.3 (`h3` ALPN) handshake probe with configured `fwmark`/`interface`.
+    pub async fn probe_handshake(&self, timeout: std::time::Duration) -> Result<()> {
+        tokio::time::timeout(timeout, async {
+            let addrs = resolve_host_port(&self.upstream.address, timeout).await?;
+            let server_name =
+                upstream_server_name(&self.upstream.address, self.upstream.tls.sni.as_deref())?;
+            let sni_str = server_name.to_str().into_owned();
+            let sock_opts = SocketOptions {
+                fwmark: self.upstream.fwmark,
+                interface: self.upstream.interface.clone(),
+                connect_timeout: timeout,
+                tcp_keepalive: false,
+            };
+
+            let addr_count = addrs.len().max(1) as u32;
+            let per_addr_timeout = if addr_count > 1 {
+                (timeout / addr_count).max(std::time::Duration::from_millis(250))
+            } else {
+                timeout
+            };
+
+            let mut last_err: Option<Error> = None;
+            for remote_addr in addrs {
+                let udp_socket = match bind_udp_for_quic(remote_addr.is_ipv6(), &sock_opts) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let mut endpoint = match quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    udp_socket,
+                    Arc::new(quinn::TokioRuntime),
+                ) {
+                    Ok(ep) => ep,
+                    Err(e) => {
+                        last_err =
+                            Some(Error::Http3(format!("failed to create QUIC endpoint: {e}")));
+                        continue;
+                    }
+                };
+                endpoint.set_default_client_config(self.quic_client_config.clone());
+                let connecting = match endpoint.connect(remote_addr, &sni_str) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_err = Some(Error::Http3(format!("QUIC connect setup failed: {e}")));
+                        continue;
+                    }
+                };
+                match tokio::time::timeout(per_addr_timeout, connecting).await {
+                    Ok(Ok(conn)) => {
+                        conn.close(0u32.into(), b"health_check");
+                        return Ok(());
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(Error::Http3(format!("QUIC handshake failed: {e}")));
+                    }
+                    Err(_) => {
+                        last_err = Some(Error::Timeout(format!(
+                            "QUIC handshake to {remote_addr} timed out"
+                        )));
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                Error::Http3(format!(
+                    "QUIC handshake probe failed for {}",
+                    self.upstream.address
+                ))
+            }))
+        })
+        .await
+        .map_err(|_| Error::Timeout("H3 handshake health check timed out".into()))?
+    }
 }
 
 enum OpenStreamErr {

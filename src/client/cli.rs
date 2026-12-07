@@ -283,6 +283,7 @@ impl ClientCli {
                     insecure_skip_verify: self.insecure,
                 },
                 pool: Default::default(),
+                health_check: None,
             };
             let ups = UpstreamsConfig {
                 routing: Default::default(),

@@ -400,19 +400,40 @@ function renderUpstreams(list) {
   }
   sec.classList.remove('hidden');
   const tbody = document.getElementById('upstreams-tbody');
-  tbody.innerHTML = list.map(u => `
+  tbody.innerHTML = list.map(u => {
+    const hc = u.health_check;
+    let healthLabel = 'healthy';
+    if (!u.healthy) {
+      if (u.health_status === 'unhealthy' && hc) {
+        healthLabel = 'unhealthy (' + hc.mode + ', ' + hc.consecutive_failures + ')';
+      } else {
+        healthLabel = 'circuit-open (' + u.consecutive_failures + ')';
+      }
+    } else if (hc && hc.last_latency_ms != null) {
+      healthLabel = 'healthy (' + hc.last_latency_ms + ' ms)';
+    }
+    const hcTipParts = [];
+    if (hc) {
+      hcTipParts.push('active check: ' + hc.mode);
+      if (hc.last_latency_ms != null) hcTipParts.push('probe: ' + hc.last_latency_ms + ' ms');
+      if (hc.last_checked_at) hcTipParts.push('checked: ' + hc.last_checked_at);
+      if (hc.last_error) hcTipParts.push('error: ' + hc.last_error);
+    }
+    const hcTip = hcTipParts.join(' | ');
+    return `
     <tr>
       <td><strong>${esc(u.name)}</strong></td>
       <td class="mono">${esc(u.address)}</td>
       <td><span class="badge info">${esc(u.protocol)}</span></td>
-      <td><span class="badge ${u.healthy ? 'ok' : 'err'}">${u.healthy ? 'healthy' : 'circuit-open (' + u.consecutive_failures + ')'}</span></td>
+      <td><span class="badge ${u.healthy ? 'ok' : 'err'}" title="${esc(hcTip)}">${esc(healthLabel)}</span></td>
       <td class="mono">${u.weight}</td>
       <td class="mono">${u.active_connections}</td>
       <td class="mono">${u.pool.active_connections} / ${u.pool.active_streams}</td>
       <td class="mono">${u.total_ok} / ${u.total_err}</td>
       <td class="mono">${u.avg_latency_ms} ms</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 }
 
 function renderConnections() {

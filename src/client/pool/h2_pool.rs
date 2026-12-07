@@ -338,6 +338,60 @@ impl H2Pool {
             last_used: std::sync::Mutex::new(Instant::now()),
         }))
     }
+
+    /// Performs an isolated HTTP/2 (`h2` over TLS or `h2c`) handshake + PING round-trip probe.
+    pub async fn probe_handshake(&self, timeout: std::time::Duration) -> Result<()> {
+        tokio::time::timeout(timeout, async {
+            let sock_opts = SocketOptions {
+                fwmark: self.upstream.fwmark,
+                interface: self.upstream.interface.clone(),
+                connect_timeout: timeout,
+                tcp_keepalive: false,
+            };
+            let tcp = connect_tcp_host(&self.upstream.address, &sock_opts).await?;
+            if let Some(tls_cfg) = &self.tls_config {
+                let server_name =
+                    upstream_server_name(&self.upstream.address, self.upstream.tls.sni.as_deref())?;
+                let tls = TlsConnector::from(tls_cfg.clone())
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|e| Error::Tls(format!("H2 TLS handshake failed: {e}")))?;
+                h2_ping_once(tls).await
+            } else {
+                h2_ping_once(tcp).await
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout("H2 handshake health check timed out".into()))?
+    }
+}
+
+async fn h2_ping_once<T>(io: T) -> Result<()>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (_send_req, mut conn) = h2::client::Builder::new()
+        .handshake::<T, Bytes>(io)
+        .await
+        .map_err(|e| Error::Http2(format!("H2 handshake failed: {e}")))?;
+    let mut ping_pong = conn
+        .ping_pong()
+        .ok_or_else(|| Error::Http2("H2 connection did not expose ping_pong".into()))?;
+    let ping_fut = ping_pong.ping(h2::Ping::opaque());
+    tokio::pin!(ping_fut);
+    tokio::pin!(conn);
+
+    tokio::select! {
+        res = &mut ping_fut => {
+            res.map(|_| ()).map_err(|e| Error::Http2(format!("H2 PING failed: {e}")))
+        }
+        res = &mut conn => {
+            match res {
+                Ok(()) => Err(Error::Http2("H2 connection closed before PING reply".into())),
+                Err(e) => Err(Error::Http2(format!("H2 driver error during probe: {e}"))),
+            }
+        }
+    }
 }
 
 enum OpenStreamErr {
