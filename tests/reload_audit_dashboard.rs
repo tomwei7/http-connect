@@ -95,10 +95,15 @@ listen = "127.0.0.1:0"
     let runtime = ClientRuntime::start(resolved).await.unwrap();
     let admin_addr = runtime.admin_addr.expect("admin addr");
 
-    // 1. Dashboard HTML is served at `/`
+    // 1. Dashboard HTML and vendored Pico CSS are served at `/` and `/assets/pico.min.css`
     let (code, html) = http_request(admin_addr, "GET", "/", None).await;
     assert_eq!(code, 200);
     assert!(html.contains("http-connect Dashboard"));
+    assert!(html.contains("/assets/pico.min.css"));
+
+    let (code, css) = http_request(admin_addr, "GET", "/assets/pico.min.css", None).await;
+    assert_eq!(code, 200);
+    assert!(css.contains("Pico CSS"));
 
     // 2. Protected `/api/overview` rejects missing token and accepts valid Bearer token
     let (code, _) = http_request(admin_addr, "GET", "/api/overview", None).await;
