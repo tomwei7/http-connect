@@ -22,7 +22,8 @@ Linux-only transparent TCP proxy (`hc-client`) and full-protocol HTTP CONNECT pr
 - **TLS & Auth**: Basic Auth (`Proxy-Authorization`), custom `CONNECT` headers, custom CA, mTLS client certificates, SNI override, optional `insecure_skip_verify`
 - **Multi-Upstream Scheduling**: `failover`, `round_robin`, `least_conn`, `weighted`, passive circuit breaker, and connect-phase retry
 - **External `upstreams_file` Hot Reload**:
-  - Dynamically reload upstreams via file watcher (`notify`), `SIGHUP`, or `POST /api/reload` when `upstreams_file` is configured
+  - Dynamically reload upstreams via file watcher (`notify`), optional periodic check (`[reload].check_interval`), `SIGHUP`, or `POST /api/reload` when `upstreams_file` is configured
+  - Optional `[reload.pre_check_hook]` command executed (with timeout) before checking/reloading `upstreams_file`, aborting and preserving active upstreams on hook failure
   - Inline `[[upstreams]]` in the main config are static and explicitly disallow reload
 
 ### `hc-server` (HTTP CONNECT Proxy Server)

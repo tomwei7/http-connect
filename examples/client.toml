@@ -13,6 +13,23 @@ format = "pretty"                 # pretty | json
 [reload]
 watch_file = true
 debounce = "300ms"
+# Optional periodic check interval. When unset, automatic reload relies solely on `watch_file` (notify).
+# When set, runs `pre_check_hook` (if configured) on each interval and reloads only if `upstreams_file` changed.
+# check_interval = "60s"
+
+# Optional hook executed before checking/reloading `upstreams_file`
+# (on periodic checks, filesystem change checks, SIGHUP, and POST /api/reload; not run on startup).
+# Receives `HC_UPSTREAMS_FILE` (absolute path) and `HC_RELOAD_TRIGGER` environment variables.
+# By default (`shell` unset), runs via `/bin/sh -c <command>` when `args` is empty, or executes
+# `<command> <args...>` directly when `args` is non-empty. Set `shell = false` to execute
+# directly without a shell even when `args` is empty.
+# [reload.pre_check_hook]
+# command = "/usr/local/bin/fetch-upstreams.sh"
+# args = []
+# shell = false
+# working_dir = "."
+# timeout = "30s"
+# env = {}
 
 [admin]
 enabled = true
