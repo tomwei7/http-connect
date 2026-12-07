@@ -368,11 +368,18 @@ function applyOverview(ov) {
       rb.textContent = ov.reload.last_error
         ? 'reload error (v' + ov.reload.version + ')'
         : 'upstreams v' + ov.reload.version + ' (hot-reload)';
+      const tipParts = [];
+      if (ov.reload.last_error) tipParts.push('error: ' + ov.reload.last_error);
+      if (ov.reload.last_trigger) tipParts.push('trigger: ' + ov.reload.last_trigger);
+      if (ov.reload.last_checked_at) tipParts.push('checked: ' + ov.reload.last_checked_at);
+      if (ov.reload.last_reloaded_at) tipParts.push('reloaded: ' + ov.reload.last_reloaded_at);
+      rb.title = tipParts.join(' | ');
       btn.disabled = false;
       btn.title = 'Reload external upstreams file: ' + ov.reload.source;
     } else {
       rb.className = 'badge warn';
       rb.textContent = 'reload disabled (inline upstreams)';
+      rb.title = 'Inline upstreams cannot be reloaded';
       btn.disabled = true;
       btn.title = 'Inline upstreams cannot be reloaded; configure upstreams_file to enable hot reload';
     }

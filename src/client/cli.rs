@@ -153,11 +153,12 @@ impl ClientCli {
         let mut resolved = if let Some(cfg_path) = &self.config {
             let mut r = ClientConfig::load_from_file(cfg_path)?;
             if let Some(ext) = &self.upstreams_file {
-                let ups = UpstreamsConfig::load_from_file(ext)?;
+                let (ups, raw_bytes) = UpstreamsConfig::load_from_file_with_bytes(ext)?;
                 r.main.upstreams_file = Some(ext.clone());
                 r.main.upstreams.clear();
                 r.upstreams_source = UpstreamsSource::ExternalFile(ext.clone());
                 r.upstreams = ups;
+                r.initial_upstreams_bytes = Some(raw_bytes);
             }
             r
         } else {
@@ -215,15 +216,19 @@ impl ClientCli {
             },
         });
 
-        let (source, upstreams) = if let Some(ext) = &self.upstreams_file {
+        let (source, upstreams, initial_upstreams_bytes) = if let Some(ext) = &self.upstreams_file {
             if self.upstream.is_some() {
                 return Err(Error::Config(
                     "cannot specify both --upstreams-file and --upstream".into(),
                 ));
             }
-            let ups = UpstreamsConfig::load_from_file(ext)?;
+            let (ups, raw_bytes) = UpstreamsConfig::load_from_file_with_bytes(ext)?;
             main.upstreams_file = Some(ext.clone());
-            (UpstreamsSource::ExternalFile(ext.clone()), ups)
+            (
+                UpstreamsSource::ExternalFile(ext.clone()),
+                ups,
+                Some(raw_bytes),
+            )
         } else {
             let upstream_raw = self.upstream.as_deref().ok_or_else(|| {
                 Error::Config(
@@ -283,13 +288,14 @@ impl ClientCli {
                 routing: Default::default(),
                 upstreams: vec![u],
             };
-            (UpstreamsSource::Inline, ups)
+            (UpstreamsSource::Inline, ups, None)
         };
 
         Ok(ResolvedClientConfig {
             main,
             upstreams_source: source,
             upstreams,
+            initial_upstreams_bytes,
         })
     }
 }

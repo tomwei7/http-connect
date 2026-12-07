@@ -261,7 +261,7 @@ async fn api_reload(State(state): State<AdminState>, headers: HeaderMap) -> Resp
         )
             .into_response();
     };
-    match reloader.reload("api") {
+    match reloader.reload("api").await {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(Error::ReloadDisabled(msg)) => (
             StatusCode::BAD_REQUEST,

@@ -71,17 +71,17 @@ impl ClientRuntime {
 
         let registry = Arc::new(ConnRegistry::new());
         let initial_mgr = UpstreamManager::from_config(&cfg.upstreams)?;
-        let reloader = UpstreamsReloader::new(
+        let cancel = CancellationToken::new();
+        let conn_tracker = TaskTracker::new();
+        let reloader = UpstreamsReloader::with_reload_config(
             cfg.upstreams_source.clone(),
             initial_mgr,
+            cfg.initial_upstreams_bytes.clone(),
+            &cfg.main.reload,
+            cancel.clone(),
             metrics.clone(),
             audit.clone(),
         );
-
-        let cancel = CancellationToken::new();
-        let conn_tracker = TaskTracker::new();
-        registry.spawn_rate_sampler(cancel.clone());
-        reloader.spawn_file_watcher(&cfg.main.reload, cancel.clone());
 
         // Bind all configured transparent proxy inbounds BEFORE touching iptables so bind errors
         // never leave dangling firewall rules.
@@ -130,8 +130,11 @@ impl ClientRuntime {
         };
         let admin_addr = spawn_admin_server(&cfg.main.admin, admin_state, cancel.clone()).await?;
 
-        // Spawn accept loops for every inbound listener.
+        // Spawn background subsystems & accept loops only after all fallible startup steps succeed
+        // so early errors never leak watchers, hooks, or samplers.
         let mut tasks = JoinSet::new();
+        registry.spawn_rate_sampler(cancel.clone());
+        reloader.spawn_watchers(&cfg.main.reload, cancel.clone(), &mut tasks);
         let relay_opts = cfg.main.relay.to_relay_options();
 
         for (in_cfg, listener) in bound_listeners {
