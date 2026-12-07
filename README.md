@@ -83,3 +83,47 @@ curl -X POST http://127.0.0.1:9090/api/reload
 ```bash
 cargo test
 ```
+
+## Development & Release Automation
+
+A `Makefile` and `scripts/release.sh` are provided for day-to-day checks, benchmarks, local packaging, and releases:
+
+```bash
+# Show all available targets and supported variables
+make help
+
+# Run formatting, clippy (-D warnings), and all unit + integration tests
+make ci
+
+# Build optimized release binaries (thin LTO, debuginfo stripped)
+make build-release
+
+# Install hc-client and hc-server (defaults to ~/.local/bin; override with PREFIX=/usr/local)
+make install
+
+# Run multi-protocol throughput benchmark or rootless live Dashboard demo
+make bench
+make demo
+
+# Package release tarball + SHA256 into dist/
+make package
+
+# Recommended CI release flow: verify CI & version, create annotated v<version> tag,
+# and push it to trigger GitHub Actions multi-arch static musl release
+make release-tag
+
+# Local draft release flow: verify CI, package current host arch, and create a draft
+# GitHub Release (or upload assets to an existing release) via gh without pushing a tag
+make release
+
+# Preview tag / gh mutation commands without pushing or calling gh create/upload
+# (still runs `make ci` and builds packages unless SKIP_CI=1 / SKIP_BUILD=1 are also set)
+DRY_RUN=1 make release-tag
+DRY_RUN=1 make release
+```
+
+GitHub Actions workflows:
+- `.github/workflows/ci.yml`: runs `make fmt-check`, `make lint`, `make test`, and `make build-release` (`--locked`) on pushes and pull requests to `main`.
+- `.github/workflows/release.yml`:
+  - On `v*.*.*` tag pushes: verifies the tag matches `Cargo.toml`, runs `make ci`, builds static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` archives (asserting no `PT_INTERP`), verifies checksums, and publishes them with `SHA256SUMS` to GitHub Releases (automatically marking `-` tags as prereleases).
+  - On manual `workflow_dispatch`: runs a dry-run multi-arch build and uploads workflow artifacts without creating or modifying GitHub Releases.
