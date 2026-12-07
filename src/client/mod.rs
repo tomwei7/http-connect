@@ -70,7 +70,11 @@ impl ClientRuntime {
         )?;
 
         let registry = Arc::new(ConnRegistry::new());
-        let initial_mgr = UpstreamManager::from_config(&cfg.upstreams)?;
+        let initial_upstreams = cfg.upstreams.clone();
+        let initial_mgr =
+            tokio::task::spawn_blocking(move || UpstreamManager::from_config(&initial_upstreams))
+                .await
+                .map_err(|e| Error::Config(format!("failed to initialize upstreams: {e}")))??;
         let cancel = CancellationToken::new();
         let conn_tracker = TaskTracker::new();
         let reloader = UpstreamsReloader::with_reload_config(
@@ -134,6 +138,7 @@ impl ClientRuntime {
         // so early errors never leak watchers, hooks, or samplers.
         let mut tasks = JoinSet::new();
         registry.spawn_rate_sampler(cancel.clone());
+        reloader.start_health_checks();
         reloader.spawn_watchers(&cfg.main.reload, cancel.clone(), &mut tasks);
         let relay_opts = cfg.main.relay.to_relay_options();
 
@@ -217,14 +222,15 @@ impl ClientRuntime {
         })
     }
 
-    /// Gracefully shuts down accept loops, waits up to `shutdown_grace` for active tunnels to
-    /// finish flushing audit records, and cleans up automatic iptables rules.
+    /// Gracefully shuts down accept loops, waits up to `shutdown_grace` for active tunnels and
+    /// health-check probes to stop cleanly, and cleans up automatic iptables rules.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
         self.conn_tracker.close();
         let grace = self.cfg.main.relay.shutdown_grace;
         let _ = tokio::time::timeout(grace, async {
             while self.tasks.join_next().await.is_some() {}
+            self.reloader.wait_health_checks_stopped().await;
             self.conn_tracker.wait().await;
         })
         .await;

@@ -207,6 +207,9 @@ pub struct UpstreamsConfig {
     pub upstreams: Vec<UpstreamConfig>,
 }
 
+/// Default URL used by `http_get` active health checks (Google's lightweight 204 endpoint).
+pub const DEFAULT_HEALTH_CHECK_URL: &str = "https://www.gstatic.com/generate_204";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoutingConfig {
@@ -215,6 +218,8 @@ pub struct RoutingConfig {
     pub failure_threshold: u32,
     #[serde(with = "humantime_serde")]
     pub cooldown: Duration,
+    /// Global active health check settings (can be overridden per upstream via `[upstreams.health_check]`).
+    pub health_check: HealthCheckConfig,
 }
 
 impl Default for RoutingConfig {
@@ -224,7 +229,339 @@ impl Default for RoutingConfig {
             max_retries: 2,
             failure_threshold: 3,
             cooldown: Duration::from_secs(30),
+            health_check: HealthCheckConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheckMode {
+    /// Transport/protocol handshake only (TCP, TLS, H2 PING, or QUIC) — zero external target dependency.
+    Handshake,
+    /// Establish a real CONNECT tunnel to `target` (`host:port`) and close upon 200 OK.
+    Connect,
+    /// Establish a CONNECT tunnel and issue an HTTP GET request to `url` (`http://` or `https://`),
+    /// verifying that the response status code is in `expected_status`.
+    HttpGet,
+}
+
+impl HealthCheckMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HealthCheckMode::Handshake => "handshake",
+            HealthCheckMode::Connect => "connect",
+            HealthCheckMode::HttpGet => "http_get",
+        }
+    }
+}
+
+/// Active upstream health check configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthCheckConfig {
+    /// Master switch for active periodic upstream health checks (default: false).
+    pub enabled: bool,
+    /// Probe mode: `handshake`, `connect`, or `http_get` (default: `http_get`).
+    pub mode: HealthCheckMode,
+    /// Probe interval while the upstream is healthy.
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
+    /// Optional shorter probe interval while the upstream is unhealthy or circuit-open
+    /// (defaults to `interval` when unset).
+    #[serde(default, with = "humantime_serde")]
+    pub unhealthy_interval: Option<Duration>,
+    /// Maximum duration allowed for a single probe attempt.
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+    /// Consecutive successful probes required to transition an unhealthy upstream back to healthy.
+    pub healthy_threshold: u32,
+    /// Consecutive failed probes required to mark an upstream unhealthy.
+    pub unhealthy_threshold: u32,
+    /// Trigger an initial asynchronous probe immediately on startup / hot reload (non-blocking).
+    pub check_on_startup: bool,
+    /// Target `host:port` for `mode = "connect"` (required when `enabled = true` and `mode = "connect"`).
+    pub target: Option<String>,
+    /// Target URL for `mode = "http_get"` (`http://` or `https://`; default: Google's `generate_204`).
+    pub url: String,
+    /// Accepted HTTP status codes for `mode = "http_get"` (default: `[200, 204]`).
+    pub expected_status: Vec<u16>,
+    /// Skip TLS certificate verification for the inner HTTPS target in `mode = "http_get"` (testing only).
+    pub tls_insecure_skip_verify: bool,
+}
+
+impl Default for HealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: HealthCheckMode::HttpGet,
+            interval: Duration::from_secs(15),
+            unhealthy_interval: None,
+            timeout: Duration::from_secs(5),
+            healthy_threshold: 2,
+            unhealthy_threshold: 3,
+            check_on_startup: true,
+            target: None,
+            url: DEFAULT_HEALTH_CHECK_URL.to_string(),
+            expected_status: vec![200, 204],
+            tls_insecure_skip_verify: false,
+        }
+    }
+}
+
+/// Optional per-upstream overrides merged on top of `[routing.health_check]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamHealthCheckOverride {
+    pub enabled: Option<bool>,
+    pub mode: Option<HealthCheckMode>,
+    #[serde(default, with = "humantime_serde")]
+    pub interval: Option<Duration>,
+    #[serde(default, with = "humantime_serde")]
+    pub unhealthy_interval: Option<Duration>,
+    #[serde(default, with = "humantime_serde")]
+    pub timeout: Option<Duration>,
+    pub healthy_threshold: Option<u32>,
+    pub unhealthy_threshold: Option<u32>,
+    pub check_on_startup: Option<bool>,
+    pub target: Option<String>,
+    pub url: Option<String>,
+    pub expected_status: Option<Vec<u16>>,
+    pub tls_insecure_skip_verify: Option<bool>,
+}
+
+/// Parsed HTTP/HTTPS URL used by `mode = "http_get"` active health checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProbeUrl {
+    pub is_https: bool,
+    pub target: TargetAddr,
+    pub host_header: String,
+    pub path_and_query: String,
+}
+
+/// Parses and validates an `http://` or `https://` probe URL for active health checks.
+pub fn parse_http_probe_url(raw: &str) -> Result<ParsedProbeUrl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Config("health_check.url cannot be empty".into()));
+    }
+    if trimmed.contains('@') {
+        return Err(Error::Config(
+            "health_check.url must not contain userinfo ('@')".into(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(Error::Config(
+            "health_check.url must contain only printable ASCII characters".into(),
+        ));
+    }
+
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|e| Error::Config(format!("invalid health_check.url: {e}")))?;
+
+    let is_https = match uri.scheme_str().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("https") => true,
+        Some("http") => false,
+        Some(other) => {
+            return Err(Error::Config(format!(
+                "unsupported health_check.url scheme '{other}'; expected 'http' or 'https'"
+            )));
+        }
+        None => {
+            return Err(Error::Config(
+                "health_check.url must include 'http://' or 'https://' scheme".into(),
+            ));
+        }
+    };
+
+    let authority = uri
+        .authority()
+        .ok_or_else(|| Error::Config("health_check.url is missing a host".into()))?;
+
+    let host_raw = authority.host();
+    if host_raw.is_empty() {
+        return Err(Error::Config("health_check.url has an empty host".into()));
+    }
+    let default_port = if is_https { 443 } else { 80 };
+
+    // Strictly validate any explicit `:port` suffix because `http::uri::Authority::port_u16()`
+    // silently returns `None` for out-of-range or non-numeric ports (e.g. `:99999`, `:abc`).
+    let after_host = &authority.as_str()[host_raw.len()..];
+    let port = if let Some(port_str) = after_host.strip_prefix(':') {
+        let parsed: u16 = port_str.parse().map_err(|_| {
+            Error::Config(format!(
+                "invalid port '{port_str}' in health_check.url (must be 1..=65535)"
+            ))
+        })?;
+        if parsed == 0 {
+            return Err(Error::Config(
+                "health_check.url port must be greater than 0".into(),
+            ));
+        }
+        parsed
+    } else if !after_host.is_empty() {
+        return Err(Error::Config(format!(
+            "invalid authority syntax in health_check.url: unexpected '{after_host}'"
+        )));
+    } else {
+        default_port
+    };
+
+    let authority_str = format!("{host_raw}:{port}");
+    let target = TargetAddr::parse_authority(&authority_str)
+        .map_err(|e| Error::Config(format!("invalid host/port in health_check.url: {e}")))?;
+
+    if is_https {
+        let sni_host = target.host_str();
+        rustls::pki_types::ServerName::try_from(sni_host.clone()).map_err(|_| {
+            Error::Config(format!(
+                "invalid TLS server name '{sni_host}' in https health_check.url"
+            ))
+        })?;
+    }
+
+    let host_header = if port == default_port {
+        host_raw.to_string()
+    } else {
+        format!("{host_raw}:{port}")
+    };
+
+    // Normalize to RFC 9112 origin-form: empty path becomes "/", and "?query" becomes "/?query".
+    let raw_pq = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("");
+    let path_and_query = if raw_pq.is_empty() {
+        "/".to_string()
+    } else if raw_pq.starts_with('?') {
+        format!("/{raw_pq}")
+    } else {
+        raw_pq.to_string()
+    };
+
+    Ok(ParsedProbeUrl {
+        is_https,
+        target,
+        host_header,
+        path_and_query,
+    })
+}
+
+impl HealthCheckConfig {
+    /// Merges an optional per-upstream override onto this global default configuration.
+    pub fn apply_override(&self, ov: Option<&UpstreamHealthCheckOverride>) -> Self {
+        let mut merged = self.clone();
+        if let Some(o) = ov {
+            if let Some(v) = o.enabled {
+                merged.enabled = v;
+            }
+            if let Some(v) = o.mode {
+                merged.mode = v;
+            }
+            if let Some(v) = o.interval {
+                merged.interval = v;
+                // Avoid inheriting a slower global `unhealthy_interval` when overriding `interval`
+                // without explicitly specifying `unhealthy_interval`.
+                if o.unhealthy_interval.is_none() {
+                    merged.unhealthy_interval = None;
+                }
+            }
+            if let Some(v) = o.unhealthy_interval {
+                merged.unhealthy_interval = Some(v);
+            }
+            if let Some(v) = o.timeout {
+                merged.timeout = v;
+            }
+            if let Some(v) = o.healthy_threshold {
+                merged.healthy_threshold = v;
+            }
+            if let Some(v) = o.unhealthy_threshold {
+                merged.unhealthy_threshold = v;
+            }
+            if let Some(v) = o.check_on_startup {
+                merged.check_on_startup = v;
+            }
+            if let Some(v) = &o.target {
+                merged.target = Some(v.clone());
+            }
+            if let Some(v) = &o.url {
+                merged.url = v.clone();
+            }
+            if let Some(v) = &o.expected_status {
+                merged.expected_status = v.clone();
+            }
+            if let Some(v) = o.tls_insecure_skip_verify {
+                merged.tls_insecure_skip_verify = v;
+            }
+        }
+        merged
+    }
+
+    pub fn effective_unhealthy_interval(&self) -> Duration {
+        self.unhealthy_interval.unwrap_or(self.interval)
+    }
+
+    pub fn validate(&self, ctx: &str) -> Result<()> {
+        if self.interval.is_zero() {
+            return Err(Error::Config(format!(
+                "{ctx}.interval must be greater than 0"
+            )));
+        }
+        if let Some(ui) = self.unhealthy_interval
+            && ui.is_zero()
+        {
+            return Err(Error::Config(format!(
+                "{ctx}.unhealthy_interval must be greater than 0"
+            )));
+        }
+        if self.timeout.is_zero() {
+            return Err(Error::Config(format!(
+                "{ctx}.timeout must be greater than 0"
+            )));
+        }
+        if self.healthy_threshold == 0 {
+            return Err(Error::Config(format!(
+                "{ctx}.healthy_threshold must be >= 1"
+            )));
+        }
+        if self.unhealthy_threshold == 0 {
+            return Err(Error::Config(format!(
+                "{ctx}.unhealthy_threshold must be >= 1"
+            )));
+        }
+
+        if !self.enabled {
+            return Ok(());
+        }
+
+        match self.mode {
+            HealthCheckMode::Handshake => {}
+            HealthCheckMode::Connect => {
+                let target = self.target.as_deref().ok_or_else(|| {
+                    Error::Config(format!(
+                        "{ctx}.target ('host:port') is required when mode = 'connect'"
+                    ))
+                })?;
+                TargetAddr::parse_authority(target).map_err(|e| {
+                    Error::Config(format!("{ctx}.target '{target}' is invalid: {e}"))
+                })?;
+            }
+            HealthCheckMode::HttpGet => {
+                parse_http_probe_url(&self.url)
+                    .map_err(|e| Error::Config(format!("{ctx}: {e}")))?;
+                if self.expected_status.is_empty() {
+                    return Err(Error::Config(format!(
+                        "{ctx}.expected_status cannot be empty when mode = 'http_get'"
+                    )));
+                }
+                for &code in &self.expected_status {
+                    if !(100..=599).contains(&code) {
+                        return Err(Error::Config(format!(
+                            "{ctx}.expected_status contains invalid HTTP status code {code}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -295,6 +632,9 @@ pub struct UpstreamConfig {
     pub tls: ClientTlsConfig,
     #[serde(default)]
     pub pool: PoolConfig,
+    /// Optional per-upstream override of `[routing.health_check]`.
+    #[serde(default)]
+    pub health_check: Option<UpstreamHealthCheckOverride>,
 }
 
 fn default_weight() -> u32 {
@@ -608,6 +948,7 @@ impl UpstreamsConfig {
                 "routing.failure_threshold must be >= 1".into(),
             ));
         }
+        self.routing.health_check.validate("routing.health_check")?;
 
         let mut names = HashSet::new();
         for u in &self.upstreams {
@@ -647,6 +988,11 @@ impl UpstreamsConfig {
                     u.name
                 )));
             }
+            let effective_hc = self
+                .routing
+                .health_check
+                .apply_override(u.health_check.as_ref());
+            effective_hc.validate(&format!("upstreams[{}].health_check", u.name))?;
         }
         Ok(())
     }
@@ -939,5 +1285,152 @@ env = {{ "BAD=KEY" = "1" }}
         );
         let err = ClientConfig::parse_and_resolve(&bad_env_key, Path::new(".")).unwrap_err();
         assert!(err.to_string().contains("invalid variable name"));
+    }
+
+    #[test]
+    fn health_check_defaults_and_per_upstream_overrides() {
+        let up_toml = r#"
+[routing]
+strategy = "round_robin"
+
+[routing.health_check]
+enabled = true
+interval = "10s"
+unhealthy_interval = "3s"
+timeout = "4s"
+healthy_threshold = 2
+unhealthy_threshold = 3
+
+[[upstreams]]
+name = "default-hc"
+address = "127.0.0.1:8080"
+protocol = "http1"
+
+[[upstreams]]
+name = "override-hc"
+address = "127.0.0.1:8081"
+protocol = "http2"
+  [upstreams.health_check]
+  mode = "handshake"
+  interval = "20s"
+
+[[upstreams]]
+name = "disabled-hc"
+address = "127.0.0.1:8082"
+protocol = "http1"
+  [upstreams.health_check]
+  enabled = false
+"#;
+        let cfg = UpstreamsConfig::parse_str(up_toml, Path::new(".")).unwrap();
+        assert!(cfg.routing.health_check.enabled);
+        assert_eq!(cfg.routing.health_check.mode, HealthCheckMode::HttpGet);
+        assert_eq!(cfg.routing.health_check.url, DEFAULT_HEALTH_CHECK_URL);
+        assert_eq!(cfg.routing.health_check.expected_status, vec![200, 204]);
+        assert!(cfg.routing.health_check.check_on_startup);
+
+        let eff0 = cfg
+            .routing
+            .health_check
+            .apply_override(cfg.upstreams[0].health_check.as_ref());
+        assert!(eff0.enabled);
+        assert_eq!(eff0.mode, HealthCheckMode::HttpGet);
+        assert_eq!(eff0.url, "https://www.gstatic.com/generate_204");
+        assert_eq!(eff0.effective_unhealthy_interval(), Duration::from_secs(3));
+
+        let eff1 = cfg
+            .routing
+            .health_check
+            .apply_override(cfg.upstreams[1].health_check.as_ref());
+        assert!(eff1.enabled);
+        assert_eq!(eff1.mode, HealthCheckMode::Handshake);
+        assert_eq!(eff1.interval, Duration::from_secs(20));
+        // Overriding `interval` without overriding `unhealthy_interval` resets inherited `unhealthy_interval`.
+        assert_eq!(eff1.unhealthy_interval, None);
+        assert_eq!(eff1.effective_unhealthy_interval(), Duration::from_secs(20));
+
+        let eff2 = cfg
+            .routing
+            .health_check
+            .apply_override(cfg.upstreams[2].health_check.as_ref());
+        assert!(!eff2.enabled);
+    }
+
+    #[test]
+    fn parse_http_probe_url_supports_http_https_ipv6_and_rejects_invalid() {
+        let g = parse_http_probe_url(DEFAULT_HEALTH_CHECK_URL).unwrap();
+        assert!(g.is_https);
+        assert_eq!(g.target.to_authority(), "www.gstatic.com:443");
+        assert_eq!(g.host_header, "www.gstatic.com");
+        assert_eq!(g.path_and_query, "/generate_204");
+
+        let custom = parse_http_probe_url("http://127.0.0.1:8888/healthz?probe=1").unwrap();
+        assert!(!custom.is_https);
+        assert_eq!(custom.target.to_authority(), "127.0.0.1:8888");
+        assert_eq!(custom.host_header, "127.0.0.1:8888");
+        assert_eq!(custom.path_and_query, "/healthz?probe=1");
+
+        let query_only = parse_http_probe_url("http://example.com?probe=1").unwrap();
+        assert_eq!(query_only.path_and_query, "/?probe=1");
+
+        let frag_only = parse_http_probe_url("http://example.com#section").unwrap();
+        assert_eq!(frag_only.path_and_query, "/");
+
+        let ipv6 = parse_http_probe_url("http://[::1]:9000").unwrap();
+        assert_eq!(ipv6.target.to_authority(), "[::1]:9000");
+        assert_eq!(ipv6.host_header, "[::1]:9000");
+        assert_eq!(ipv6.path_and_query, "/");
+
+        assert!(parse_http_probe_url("ftp://example.com/a").is_err());
+        let userinfo_err = parse_http_probe_url("http://user:secret_pw@example.com/").unwrap_err();
+        assert!(!userinfo_err.to_string().contains("secret_pw"));
+        assert!(parse_http_probe_url("http://example.com/\r\nX-Inject: 1").is_err());
+        assert!(parse_http_probe_url("http://example.com:99999/healthz").is_err());
+        assert!(parse_http_probe_url("http://example.com:abc/healthz").is_err());
+        assert!(parse_http_probe_url("http://example.com:0/healthz").is_err());
+        assert!(parse_http_probe_url("http://example.com/héllo").is_err());
+        assert!(parse_http_probe_url("https://-bad.example.com/healthz").is_err());
+    }
+
+    #[test]
+    fn reject_invalid_health_check_configs() {
+        let missing_connect_target = r#"
+[routing.health_check]
+enabled = true
+mode = "connect"
+
+[[upstreams]]
+name = "u1"
+address = "127.0.0.1:8080"
+protocol = "http1"
+"#;
+        let err = UpstreamsConfig::parse_str(missing_connect_target, Path::new(".")).unwrap_err();
+        assert!(err.to_string().contains("target"));
+
+        let empty_statuses = r#"
+[routing.health_check]
+enabled = true
+mode = "http_get"
+expected_status = []
+
+[[upstreams]]
+name = "u1"
+address = "127.0.0.1:8080"
+protocol = "http1"
+"#;
+        let err = UpstreamsConfig::parse_str(empty_statuses, Path::new(".")).unwrap_err();
+        assert!(err.to_string().contains("expected_status"));
+
+        let unknown_field = r#"
+[routing.health_check]
+enabled = true
+unknown_key = 123
+
+[[upstreams]]
+name = "u1"
+address = "127.0.0.1:8080"
+protocol = "http1"
+"#;
+        let err = UpstreamsConfig::parse_str(unknown_field, Path::new(".")).unwrap_err();
+        assert!(err.to_string().contains("unknown field"));
     }
 }

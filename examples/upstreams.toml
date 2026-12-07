@@ -7,6 +7,21 @@ max_retries = 2
 failure_threshold = 3
 cooldown = "30s"
 
+# Optional active periodic health checks (disabled by default).
+# Modes: "http_get" (default), "connect", or "handshake" (zero external target dependency).
+# [routing.health_check]
+# enabled = true
+# mode = "http_get"
+# url = "https://www.gstatic.com/generate_204"  # default; supports http:// and https://
+# expected_status = [200, 204]
+# # target = "www.gstatic.com:443"              # required when mode = "connect"
+# interval = "15s"
+# unhealthy_interval = "5s"
+# timeout = "5s"
+# healthy_threshold = 2
+# unhealthy_threshold = 3
+# check_on_startup = true
+
 [[upstreams]]
 name = "primary-h3"
 address = "proxy-a.example.com:8443"
@@ -14,6 +29,11 @@ protocol = "http3"                # http1 | https1 | http2 | h2c | http3 | auto
 weight = 10
 connect_timeout = "10s"
 fwmark = 0x1                      # Linux SO_MARK applied to QUIC UDP sockets
+
+  # Optional per-upstream override of [routing.health_check]:
+  # [upstreams.health_check]
+  # mode = "handshake"
+  # enabled = true
 
   [upstreams.auth]
   username = "alice"

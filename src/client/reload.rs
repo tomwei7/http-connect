@@ -1,6 +1,6 @@
 use crate::audit::{AuditEvent, AuditLogger};
 use crate::client::config::{ReloadConfig, ReloadHookConfig, UpstreamsConfig, UpstreamsSource};
-use crate::client::upstream::{UpstreamManager, UpstreamSnapshot};
+use crate::client::upstream::{UpstreamManager, UpstreamSnapshot, spawn_health_checks};
 use crate::error::{Error, Result};
 use crate::metrics::{Metrics, ResultLabels};
 use arc_swap::ArcSwap;
@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// Maximum number of bytes retained in memory from hook stdout/stderr pipes.
 /// Pipes are always drained to EOF to avoid deadlocking the child process.
@@ -59,6 +60,11 @@ pub struct UpstreamsReloader {
     pre_check_hook: Option<ReloadHookConfig>,
     shutdown: CancellationToken,
     current: Arc<ArcSwap<UpstreamManager>>,
+    /// Per-generation cancellation token for active upstream health check tasks.
+    /// `None` until `start_health_checks()` is called; replaced and cancelled on every reload.
+    health_check_gen: std::sync::Mutex<Option<CancellationToken>>,
+    /// Tracks all spawned active health-check tasks so graceful shutdown waits for them to exit.
+    health_check_tasks: TaskTracker,
     /// Serializes all check/reload operations and tracks loaded/observed file snapshots.
     reload_state: tokio::sync::Mutex<ReloadState>,
     status: RwLock<ReloadStatus>,
@@ -114,6 +120,8 @@ impl UpstreamsReloader {
             pre_check_hook: reload_cfg.pre_check_hook.clone(),
             shutdown,
             current: Arc::new(ArcSwap::from_pointee(initial)),
+            health_check_gen: std::sync::Mutex::new(None),
+            health_check_tasks: TaskTracker::new(),
             reload_state: tokio::sync::Mutex::new(ReloadState {
                 last_loaded_bytes: snapshot_bytes.clone(),
                 last_observed_bytes: snapshot_bytes,
@@ -130,6 +138,86 @@ impl UpstreamsReloader {
             metrics,
             audit,
         })
+    }
+
+    /// Starts active health checks for the currently active `UpstreamManager` (works in both
+    /// external-file and inline modes). Subsequent hot reloads automatically cancel the old
+    /// generation's probes and start probes for the new generation.
+    pub fn start_health_checks(&self) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let (mgr, new_token) = {
+            let mut guard = self
+                .health_check_gen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.shutdown.is_cancelled() {
+                return;
+            }
+            if let Some(old_token) = guard.take() {
+                old_token.cancel();
+            }
+            let next = self.shutdown.child_token();
+            *guard = Some(next.clone());
+            // Load `current` while holding `health_check_gen` to prevent a TOCTOU race with a
+            // concurrent `swap_manager` from an early `/api/reload`.
+            (self.current.load_full(), next)
+        };
+        self.metrics.sync_upstreams(&mgr.snapshots());
+        spawn_health_checks(
+            mgr,
+            new_token,
+            self.metrics.clone(),
+            self.audit.clone(),
+            Some(&self.health_check_tasks),
+        );
+    }
+
+    /// Waits for all active health-check tasks to finish exiting during graceful shutdown.
+    pub async fn wait_health_checks_stopped(&self) {
+        {
+            let mut guard = self
+                .health_check_gen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(token) = guard.take() {
+                token.cancel();
+            }
+        }
+        self.health_check_tasks.close();
+        self.health_check_tasks.wait().await;
+    }
+
+    fn swap_manager(&self, new_mgr: Arc<UpstreamManager>) {
+        let next_hc_token = {
+            let mut guard = self
+                .health_check_gen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.current.store(new_mgr.clone());
+            if guard.is_none() || self.shutdown.is_cancelled() {
+                None
+            } else {
+                if let Some(old_token) = guard.take() {
+                    old_token.cancel();
+                }
+                let next = self.shutdown.child_token();
+                *guard = Some(next.clone());
+                Some(next)
+            }
+        };
+        // Immediately sync & prune stale Prometheus gauge series for removed/renamed upstreams.
+        self.metrics.sync_upstreams(&new_mgr.snapshots());
+        if let Some(token) = next_hc_token {
+            spawn_health_checks(
+                new_mgr,
+                token,
+                self.metrics.clone(),
+                self.audit.clone(),
+                Some(&self.health_check_tasks),
+            );
+        }
     }
 
     /// Lock-free load of the currently active `UpstreamManager`.
@@ -190,7 +278,7 @@ impl UpstreamsReloader {
 
         match build_manager_from_bytes_async(path.clone(), raw_bytes.clone()).await {
             Ok((manager, count)) => {
-                self.current.store(Arc::new(manager));
+                self.swap_manager(Arc::new(manager));
                 state.last_loaded_bytes = Some(raw_bytes);
                 Ok(self.record_reload_success(&path, trigger, count))
             }
@@ -294,7 +382,7 @@ impl UpstreamsReloader {
 
         match build_manager_from_bytes_async(path.to_path_buf(), raw_bytes.clone()).await {
             Ok((manager, count)) => {
-                self.current.store(Arc::new(manager));
+                self.swap_manager(Arc::new(manager));
                 state.last_loaded_bytes = Some(raw_bytes);
                 Ok(Some(self.record_reload_success(path, trigger, count)))
             }

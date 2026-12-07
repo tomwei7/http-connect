@@ -70,6 +70,7 @@ fn make_upstream(
             keepalive_interval: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
         },
+        health_check: None,
     }
 }
 
@@ -484,6 +485,7 @@ async fn e2e_multi_upstream_failover_and_sni_sniffing_pipeline() {
             max_retries: 2,
             failure_threshold: 1,
             cooldown: Duration::from_secs(30),
+            ..RoutingConfig::default()
         },
         upstreams: vec![
             make_upstream(
@@ -596,6 +598,7 @@ async fn regression_cold_start_h2_pool_acl_403_no_trip_and_terminated_byte_audit
                 max_retries: 2,
                 failure_threshold: 2,
                 cooldown: Duration::from_secs(30),
+                ..RoutingConfig::default()
             },
             upstreams: vec![make_upstream(
                 "h2c-cold",

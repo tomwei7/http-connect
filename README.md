@@ -20,7 +20,7 @@ Linux-only transparent TCP proxy (`hc-client`) and full-protocol HTTP CONNECT pr
   - `http3` (QUIC / TLS 1.3 ALPN `h3`) — with `SO_MARK` UDP socket, multiplexed QUIC pool, and auto-reconnect
   - `auto` (TLS ALPN `["h2", "http/1.1"]` negotiation)
 - **TLS & Auth**: Basic Auth (`Proxy-Authorization`), custom `CONNECT` headers, custom CA, mTLS client certificates, SNI override, optional `insecure_skip_verify`
-- **Multi-Upstream Scheduling**: `failover`, `round_robin`, `least_conn`, `weighted`, passive circuit breaker, and connect-phase retry
+- **Multi-Upstream Scheduling & Active Health Checks**: `failover`, `round_robin`, `least_conn`, `weighted`, passive circuit breaker, connect-phase retry, and optional active periodic probing (`handshake`, `connect`, `http_get` with configurable URL defaulting to Google's `generate_204`) with per-upstream overrides and hot-reload lifecycle management
 - **External `upstreams_file` Hot Reload**:
   - Dynamically reload upstreams via file watcher (`notify`), optional periodic check (`[reload].check_interval`), `SIGHUP`, or `POST /api/reload` when `upstreams_file` is configured
   - Optional `[reload.pre_check_hook]` command executed (with timeout) before checking/reloading `upstreams_file`, aborting and preserving active upstreams on hook failure

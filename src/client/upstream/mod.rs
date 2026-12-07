@@ -1,20 +1,31 @@
 pub mod balancer;
+pub mod health;
 
-use crate::client::config::{RoutingConfig, UpstreamConfig, UpstreamProtocol, UpstreamsConfig};
+use crate::client::config::{
+    HealthCheckConfig, RoutingConfig, UpstreamConfig, UpstreamProtocol, UpstreamsConfig,
+};
 use crate::client::pool::PoolSnapshot;
 use crate::client::pool::h2_pool::H2Pool;
 use crate::client::pool::h3_pool::H3Pool;
 use crate::client::upstream::balancer::{Balancer, CandidateMeta};
+use crate::client::upstream::health::{
+    ActiveHealthRuntime, InnerProbeTlsCache, ProbePlan, execute_http_get_over_tunnel,
+};
+pub use crate::client::upstream::health::{HealthCheckSnapshot, spawn_health_checks};
 use crate::error::{Error, Result};
 use crate::protocol::BoxTunnelStream;
 use crate::protocol::auto::{build_auto_tls_config, connect_auto_tls};
 use crate::protocol::h1::{build_https1_tls_config, connect_http1, connect_https1};
 use crate::target::TargetAddr;
+use crate::transport::socket::{SocketOptions, connect_tcp_host};
+use crate::transport::tls::upstream_server_name;
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio_rustls::TlsConnector;
 
 enum UpstreamClient {
     Http1,
@@ -24,11 +35,18 @@ enum UpstreamClient {
     Auto(Arc<rustls::ClientConfig>),
 }
 
-struct UpstreamRuntime {
-    cfg: UpstreamConfig,
+struct PassiveCircuitState {
+    consecutive_failures: u32,
+    unhealthy_until: Option<Instant>,
+    /// Monotonically incremented each time the passive circuit breaker opens/extends.
+    open_epoch: u64,
+}
+
+pub(crate) struct UpstreamRuntime {
+    pub(crate) cfg: UpstreamConfig,
     client: UpstreamClient,
-    consecutive_failures: AtomicU32,
-    unhealthy_until: Mutex<Option<Instant>>,
+    pub(crate) active_health: Option<ActiveHealthRuntime>,
+    passive: Mutex<PassiveCircuitState>,
     active_conns: Arc<AtomicUsize>,
     total_ok: AtomicU64,
     total_err: AtomicU64,
@@ -36,7 +54,11 @@ struct UpstreamRuntime {
 }
 
 impl UpstreamRuntime {
-    fn new(cfg: UpstreamConfig) -> Result<Self> {
+    fn new(
+        cfg: UpstreamConfig,
+        global_hc: &HealthCheckConfig,
+        tls_cache: &mut InnerProbeTlsCache,
+    ) -> Result<Self> {
         let client = match cfg.protocol {
             UpstreamProtocol::Http1 => UpstreamClient::Http1,
             UpstreamProtocol::Https1 => UpstreamClient::Https1(build_https1_tls_config(&cfg)?),
@@ -46,11 +68,21 @@ impl UpstreamRuntime {
             UpstreamProtocol::Http3 => UpstreamClient::H3(H3Pool::new(cfg.clone())?),
             UpstreamProtocol::Auto => UpstreamClient::Auto(build_auto_tls_config(&cfg)?),
         };
+        let effective_hc = global_hc.apply_override(cfg.health_check.as_ref());
+        let active_health = if effective_hc.enabled {
+            Some(ActiveHealthRuntime::new(effective_hc, tls_cache)?)
+        } else {
+            None
+        };
         Ok(Self {
             cfg,
             client,
-            consecutive_failures: AtomicU32::new(0),
-            unhealthy_until: Mutex::new(None),
+            active_health,
+            passive: Mutex::new(PassiveCircuitState {
+                consecutive_failures: 0,
+                unhealthy_until: None,
+                open_epoch: 0,
+            }),
             active_conns: Arc::new(AtomicUsize::new(0)),
             total_ok: AtomicU64::new(0),
             total_err: AtomicU64::new(0),
@@ -58,19 +90,57 @@ impl UpstreamRuntime {
         })
     }
 
-    fn is_healthy(&self) -> bool {
-        if let Ok(guard) = self.unhealthy_until.lock()
-            && let Some(until) = *guard
+    pub(crate) fn is_active_healthy(&self) -> bool {
+        self.active_health
+            .as_ref()
+            .is_none_or(ActiveHealthRuntime::is_healthy)
+    }
+
+    pub(crate) fn is_passive_healthy(&self) -> bool {
+        let st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+        st.unhealthy_until
+            .is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// Returns `Some(open_epoch)` if the passive circuit breaker is currently open, else `None`.
+    pub(crate) fn passive_open_epoch(&self) -> Option<u64> {
+        let st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .unhealthy_until
+            .is_some_and(|until| Instant::now() < until)
         {
-            return Instant::now() >= until;
+            Some(st.open_epoch)
+        } else {
+            None
         }
-        true
+    }
+
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.is_active_healthy() && self.is_passive_healthy()
+    }
+
+    /// Resets the passive circuit breaker ONLY if it is still open for `expected_epoch`.
+    /// Never modifies passive failure counts while the circuit is closed.
+    pub(crate) fn clear_passive_circuit_breaker(&self, expected_epoch: u64) -> bool {
+        let mut st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+        let is_open_for_epoch = st.open_epoch == expected_epoch
+            && st
+                .unhealthy_until
+                .is_some_and(|until| Instant::now() < until);
+        if is_open_for_epoch {
+            st.unhealthy_until = None;
+            st.consecutive_failures = 0;
+            true
+        } else {
+            false
+        }
     }
 
     fn record_success(&self, latency_ms: u64) {
-        self.consecutive_failures.store(0, Ordering::Relaxed);
-        if let Ok(mut guard) = self.unhealthy_until.lock() {
-            *guard = None;
+        {
+            let mut st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+            st.consecutive_failures = 0;
+            st.unhealthy_until = None;
         }
         self.total_ok.fetch_add(1, Ordering::Relaxed);
         // Simple exponential moving average (alpha = 0.25)
@@ -85,14 +155,16 @@ impl UpstreamRuntime {
 
     fn record_failure(&self, threshold: u32, cooldown: Duration) {
         self.total_err.fetch_add(1, Ordering::Relaxed);
-        let fails = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if fails >= threshold
-            && let Ok(mut guard) = self.unhealthy_until.lock()
-        {
-            *guard = Some(Instant::now() + cooldown);
+        let mut st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        if st.consecutive_failures >= threshold {
+            st.unhealthy_until = Some(Instant::now() + cooldown);
+            st.open_epoch = st.open_epoch.saturating_add(1);
+            let failures = st.consecutive_failures;
+            drop(st);
             tracing::warn!(
                 upstream = %self.cfg.name,
-                failures = fails,
+                failures,
                 cooldown_secs = cooldown.as_secs(),
                 "upstream circuit breaker opened"
             );
@@ -119,6 +191,74 @@ impl UpstreamRuntime {
             }
             UpstreamClient::H3(pool) => Ok((pool.open_tunnel(target).await?, "http3")),
             UpstreamClient::Auto(tls) => connect_auto_tls(&self.cfg, target, tls.clone()).await,
+        }
+    }
+
+    /// Executes a single active health check probe without affecting business traffic counters
+    /// or closed passive circuit-breaker failure counts.
+    pub(crate) async fn run_active_probe(&self, hc: &ActiveHealthRuntime) -> Result<()> {
+        let timeout = hc.cfg.timeout;
+        match &hc.plan {
+            ProbePlan::Handshake => self.probe_handshake(timeout).await,
+            ProbePlan::Connect { target } => tokio::time::timeout(timeout, async {
+                let (mut stream, _) = self.connect(target).await?;
+                let _ = stream.shutdown().await;
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::Timeout("CONNECT health check timed out".into()))?,
+            ProbePlan::HttpGet {
+                parsed,
+                expected_status,
+                inner_tls,
+            } => tokio::time::timeout(timeout, async {
+                let (stream, _) = self.connect(&parsed.target).await?;
+                execute_http_get_over_tunnel(stream, parsed, expected_status, inner_tls.clone())
+                    .await
+            })
+            .await
+            .map_err(|_| Error::Timeout("HTTP GET health check timed out".into()))?,
+        }
+    }
+
+    async fn probe_handshake(&self, timeout: Duration) -> Result<()> {
+        match &self.client {
+            UpstreamClient::Http1 => tokio::time::timeout(timeout, async {
+                let sock_opts = SocketOptions {
+                    fwmark: self.cfg.fwmark,
+                    interface: self.cfg.interface.clone(),
+                    connect_timeout: timeout,
+                    tcp_keepalive: false,
+                };
+                let mut stream = connect_tcp_host(&self.cfg.address, &sock_opts).await?;
+                let _ = stream.shutdown().await;
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::Timeout("TCP handshake health check timed out".into()))?,
+            UpstreamClient::Https1(tls) | UpstreamClient::Auto(tls) => {
+                tokio::time::timeout(timeout, async {
+                    let sock_opts = SocketOptions {
+                        fwmark: self.cfg.fwmark,
+                        interface: self.cfg.interface.clone(),
+                        connect_timeout: timeout,
+                        tcp_keepalive: false,
+                    };
+                    let tcp = connect_tcp_host(&self.cfg.address, &sock_opts).await?;
+                    let server_name =
+                        upstream_server_name(&self.cfg.address, self.cfg.tls.sni.as_deref())?;
+                    let mut tls_stream = TlsConnector::from(tls.clone())
+                        .connect(server_name, tcp)
+                        .await
+                        .map_err(|e| Error::Tls(format!("TLS handshake probe failed: {e}")))?;
+                    let _ = tls_stream.shutdown().await;
+                    Ok(())
+                })
+                .await
+                .map_err(|_| Error::Timeout("TLS handshake health check timed out".into()))?
+            }
+            UpstreamClient::H2(pool) => pool.probe_handshake(timeout).await,
+            UpstreamClient::H3(pool) => pool.probe_handshake(timeout).await,
         }
     }
 }
@@ -153,19 +293,21 @@ pub struct UpstreamSnapshot {
     pub protocol: String,
     pub weight: u32,
     pub healthy: bool,
+    pub health_status: String,
     pub consecutive_failures: u32,
     pub active_connections: usize,
     pub total_ok: u64,
     pub total_err: u64,
     pub avg_latency_ms: u64,
     pub pool: PoolSnapshot,
+    pub health_check: Option<HealthCheckSnapshot>,
 }
 
 /// Manages one or more upstream HTTP CONNECT proxies with load balancing,
-/// circuit breaking, and automatic connect-phase retry/failover.
+/// circuit breaking, active health checking, and automatic connect-phase retry/failover.
 pub struct UpstreamManager {
     routing: RoutingConfig,
-    upstreams: Vec<UpstreamRuntime>,
+    pub(crate) upstreams: Vec<UpstreamRuntime>,
     balancer: Balancer,
 }
 
@@ -173,8 +315,13 @@ impl UpstreamManager {
     pub fn from_config(cfg: &UpstreamsConfig) -> Result<Self> {
         cfg.validate()?;
         let mut upstreams = Vec::with_capacity(cfg.upstreams.len());
+        let mut inner_tls_cache = InnerProbeTlsCache::default();
         for u in &cfg.upstreams {
-            upstreams.push(UpstreamRuntime::new(u.clone())?);
+            upstreams.push(UpstreamRuntime::new(
+                u.clone(),
+                &cfg.routing.health_check,
+                &mut inner_tls_cache,
+            )?);
         }
         Ok(Self {
             routing: cfg.routing.clone(),
@@ -264,22 +411,42 @@ impl UpstreamManager {
             .unwrap_or_else(|| Error::NoHealthyUpstream("all upstream attempts exhausted".into())))
     }
 
-    /// Returns a point-in-time snapshot of all configured upstreams.
+    /// Returns a consistent point-in-time snapshot of all configured upstreams.
     pub fn snapshots(&self) -> Vec<UpstreamSnapshot> {
+        let now = Instant::now();
         self.upstreams
             .iter()
-            .map(|u| UpstreamSnapshot {
-                name: u.cfg.name.clone(),
-                address: u.cfg.address.clone(),
-                protocol: u.cfg.protocol.as_str().to_string(),
-                weight: u.cfg.weight,
-                healthy: u.is_healthy(),
-                consecutive_failures: u.consecutive_failures.load(Ordering::Relaxed),
-                active_connections: u.active_conns.load(Ordering::Relaxed),
-                total_ok: u.total_ok.load(Ordering::Relaxed),
-                total_err: u.total_err.load(Ordering::Relaxed),
-                avg_latency_ms: u.avg_latency_ms.load(Ordering::Relaxed),
-                pool: u.pool_snapshot(),
+            .map(|u| {
+                let hc_snap = u.active_health.as_ref().map(ActiveHealthRuntime::snapshot);
+                let active_healthy = hc_snap.as_ref().is_none_or(|s| s.healthy);
+                let (passive_healthy, consecutive_failures) = {
+                    let st = u.passive.lock().unwrap_or_else(|e| e.into_inner());
+                    let ok = st.unhealthy_until.is_none_or(|until| now >= until);
+                    (ok, st.consecutive_failures)
+                };
+                let healthy = active_healthy && passive_healthy;
+                let health_status = if !active_healthy {
+                    "unhealthy"
+                } else if !passive_healthy {
+                    "circuit_open"
+                } else {
+                    "healthy"
+                };
+                UpstreamSnapshot {
+                    name: u.cfg.name.clone(),
+                    address: u.cfg.address.clone(),
+                    protocol: u.cfg.protocol.as_str().to_string(),
+                    weight: u.cfg.weight,
+                    healthy,
+                    health_status: health_status.to_string(),
+                    consecutive_failures,
+                    active_connections: u.active_conns.load(Ordering::Relaxed),
+                    total_ok: u.total_ok.load(Ordering::Relaxed),
+                    total_err: u.total_err.load(Ordering::Relaxed),
+                    avg_latency_ms: u.avg_latency_ms.load(Ordering::Relaxed),
+                    pool: u.pool_snapshot(),
+                    health_check: hc_snap,
+                }
             })
             .collect()
     }

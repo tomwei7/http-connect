@@ -57,6 +57,19 @@ pub struct ResultLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct HealthCheckResultLabels {
+    pub upstream: String,
+    pub mode: String,
+    pub result: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct HealthCheckModeLabels {
+    pub upstream: String,
+    pub mode: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct EventLabels {
     pub event: String,
 }
@@ -71,6 +84,8 @@ pub struct Metrics {
     pub upstream_handshake_duration_seconds: Family<UpstreamProtoLabels, Histogram>,
     pub upstream_health: Family<UpstreamOnlyLabels, Gauge>,
     pub upstream_retries_total: Family<UpstreamOnlyLabels, Counter>,
+    pub upstream_health_check_total: Family<HealthCheckResultLabels, Counter>,
+    pub upstream_health_check_duration_seconds: Family<HealthCheckModeLabels, Histogram>,
     pub pool_connections_active: Family<UpstreamProtoLabels, Gauge>,
     pub pool_streams_active: Family<UpstreamProtoLabels, Gauge>,
     pub sniff_total: Family<ResultLabels, Counter>,
@@ -78,6 +93,8 @@ pub struct Metrics {
     pub upstreams_last_reload_timestamp_seconds: Gauge,
     pub audit_events_total: Family<EventLabels, Counter>,
     pub audit_dropped_total: Counter,
+    tracked_health_labels: std::sync::Mutex<std::collections::HashSet<UpstreamOnlyLabels>>,
+    tracked_pool_labels: std::sync::Mutex<std::collections::HashSet<UpstreamProtoLabels>>,
 }
 
 impl Metrics {
@@ -128,7 +145,7 @@ impl Metrics {
         let upstream_health = Family::<UpstreamOnlyLabels, Gauge>::default();
         registry.register(
             "http_connect_upstream_health",
-            "Upstream health state (1=healthy, 0=circuit_open)",
+            "Upstream health state (1=healthy, 0=unhealthy/circuit_open)",
             upstream_health.clone(),
         );
 
@@ -137,6 +154,23 @@ impl Metrics {
             "http_connect_upstream_retries",
             "Total number of upstream connect failover retries",
             upstream_retries_total.clone(),
+        );
+
+        let upstream_health_check_total = Family::<HealthCheckResultLabels, Counter>::default();
+        registry.register(
+            "http_connect_upstream_health_check",
+            "Total active upstream health check probes executed",
+            upstream_health_check_total.clone(),
+        );
+
+        let upstream_health_check_duration_seconds =
+            Family::<HealthCheckModeLabels, Histogram>::new_with_constructor(|| {
+                Histogram::new(exponential_buckets(0.002, 2.0, 14))
+            });
+        registry.register(
+            "http_connect_upstream_health_check_duration_seconds",
+            "Active upstream health check probe duration in seconds",
+            upstream_health_check_duration_seconds.clone(),
         );
 
         let pool_connections_active = Family::<UpstreamProtoLabels, Gauge>::default();
@@ -197,6 +231,8 @@ impl Metrics {
             upstream_handshake_duration_seconds,
             upstream_health,
             upstream_retries_total,
+            upstream_health_check_total,
+            upstream_health_check_duration_seconds,
             pool_connections_active,
             pool_streams_active,
             sniff_total,
@@ -204,17 +240,36 @@ impl Metrics {
             upstreams_last_reload_timestamp_seconds,
             audit_events_total,
             audit_dropped_total,
+            tracked_health_labels: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tracked_pool_labels: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
-    /// Synchronizes upstream health & H2/H3 pool gauges from live `UpstreamSnapshot`s.
+    /// Updates a single upstream's health gauge and tracks its label for reload pruning.
+    pub fn set_upstream_health(&self, upstream: String, healthy: bool) {
+        let label = UpstreamOnlyLabels { upstream };
+        self.upstream_health
+            .get_or_create(&label)
+            .set(if healthy { 1 } else { 0 });
+        if let Ok(mut guard) = self.tracked_health_labels.lock() {
+            guard.insert(label);
+        }
+    }
+
+    /// Synchronizes upstream health & H2/H3 pool gauges from live `UpstreamSnapshot`s and
+    /// prunes stale gauge series for upstreams removed by hot reload.
     pub fn sync_upstreams(&self, snapshots: &[UpstreamSnapshot]) {
+        let mut current_health = std::collections::HashSet::with_capacity(snapshots.len());
+        let mut current_pool = std::collections::HashSet::with_capacity(snapshots.len());
+
         for s in snapshots {
+            let health_label = UpstreamOnlyLabels {
+                upstream: s.name.clone(),
+            };
             self.upstream_health
-                .get_or_create(&UpstreamOnlyLabels {
-                    upstream: s.name.clone(),
-                })
+                .get_or_create(&health_label)
                 .set(if s.healthy { 1 } else { 0 });
+            current_health.insert(health_label);
 
             let proto_labels = UpstreamProtoLabels {
                 upstream: s.name.clone(),
@@ -226,6 +281,21 @@ impl Metrics {
             self.pool_streams_active
                 .get_or_create(&proto_labels)
                 .set(s.pool.active_streams as i64);
+            current_pool.insert(proto_labels);
+        }
+
+        if let Ok(mut tracked) = self.tracked_health_labels.lock() {
+            for stale in tracked.difference(&current_health) {
+                self.upstream_health.remove(stale);
+            }
+            *tracked = current_health;
+        }
+        if let Ok(mut tracked) = self.tracked_pool_labels.lock() {
+            for stale in tracked.difference(&current_pool) {
+                self.pool_connections_active.remove(stale);
+                self.pool_streams_active.remove(stale);
+            }
+            *tracked = current_pool;
         }
     }
 
