@@ -23,6 +23,7 @@ use tokio_stream::wrappers::IntervalStream;
 use tokio_util::sync::CancellationToken;
 
 const DASHBOARD_HTML: &str = include_str!("../../assets/dashboard.html");
+const PICO_CSS: &str = include_str!("../../assets/vendor/pico.min.css");
 
 /// Shared state for the management HTTP server (Web Dashboard, REST/SSE API, Prometheus `/metrics`).
 #[derive(Clone)]
@@ -81,7 +82,9 @@ pub fn build_router(state: AdminState) -> Router {
         .route("/api/events", get(api_events));
 
     if state.dashboard_enabled {
-        router = router.route("/", get(dashboard_index));
+        router = router
+            .route("/", get(dashboard_index))
+            .route("/assets/pico.min.css", get(dashboard_pico_css));
     }
     if state.metrics_enabled {
         router = router.route("/metrics", get(prometheus_metrics));
@@ -171,6 +174,17 @@ async fn healthz() -> impl IntoResponse {
 
 async fn dashboard_index() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
+}
+
+async fn dashboard_pico_css() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        PICO_CSS,
+    )
 }
 
 async fn prometheus_metrics(State(state): State<AdminState>) -> impl IntoResponse {
