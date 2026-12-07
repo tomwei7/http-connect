@@ -57,3 +57,7 @@ webpki-roots = "0.26"
 [dev-dependencies]
 rcgen = "0.13"
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
