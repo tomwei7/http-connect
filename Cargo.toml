@@ -28,6 +28,7 @@ clap = { version = "4", features = ["derive"] }
 dashmap = "6"
 domain = { version = "0.13.1", default-features = false, features = ["std"] }
 futures-util = "0.3"
+getrandom = "0.4"
 h2 = "0.4"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -58,6 +59,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 webpki-roots = "0.26"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 rcgen = "0.13"
 tempfile = "3"

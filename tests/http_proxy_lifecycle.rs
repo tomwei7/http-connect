@@ -245,3 +245,45 @@ async fn origin_404_and_local_parse_error_have_distinct_audit_outcomes() {
     );
     assert_eq!(metrics.http_parse_errors.get(), 1);
 }
+
+#[tokio::test]
+async fn connect_without_an_upgrade_stream_records_the_tunnel_outcome() {
+    let fixture = Fixture::new("3s").await;
+    let mut downstream = TcpStream::connect(fixture.addr).await.unwrap();
+    // Hyper does not supply an upgrade stream for an HTTP/1.0 Upgrade header.
+    downstream
+        .write_all(b"CONNECT example.test:443 HTTP/1.0\r\nUpgrade: TLS/1.0\r\n\r\n")
+        .await
+        .unwrap();
+    let (socket, _) = fixture.upstream.accept().await.unwrap();
+    let mut upstream = BufReader::new(socket);
+    read_head(&mut upstream).await;
+    upstream
+        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+        .await
+        .unwrap();
+    let head = timeout(
+        Duration::from_secs(3),
+        read_head(&mut BufReader::new(downstream)),
+    )
+    .await
+    .unwrap();
+    assert!(head.lines().next().unwrap().contains(" 200 "));
+    let mut byte = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(3), upstream.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let audit = fixture.client.audit.clone();
+    fixture.client.shutdown().await;
+    let requests = audit.recent_filtered(2, Some("http_request"));
+    let closed = audit.recent_filtered(2, Some("connection_closed"));
+    assert_eq!((requests.len(), closed.len()), (1, 1));
+    assert!(requests[0].request_id.is_some());
+    assert_eq!(closed[0].request_id, requests[0].request_id);
+    assert_eq!(closed[0].status, "error");
+    assert_eq!((closed[0].bytes_rx, closed[0].bytes_tx), (Some(0), Some(0)));
+}

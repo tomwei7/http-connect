@@ -106,6 +106,7 @@ pub struct Metrics {
     pub audit_events_total: Family<EventLabels, Counter>,
     pub audit_dropped_total: Counter,
     pub audit_write_errors: Counter,
+    pub audit_rotation_errors: Counter,
     pub dns_dropped: Family<DnsLabels, Counter>,
     tracked_health_labels: std::sync::Mutex<std::collections::HashSet<UpstreamOnlyLabels>>,
     tracked_pool_labels: std::sync::Mutex<std::collections::HashSet<UpstreamProtoLabels>>,
@@ -249,6 +250,12 @@ impl Metrics {
             "Audit events that could not be written to disk",
             audit_write_errors.clone(),
         );
+        let audit_rotation_errors = Counter::default();
+        registry.register(
+            "http_connect_audit_rotation_errors",
+            "Failed audit log rotation attempts",
+            audit_rotation_errors.clone(),
+        );
         let dns_dropped = Family::default();
         registry.register(
             "http_connect_dns_dropped",
@@ -304,6 +311,7 @@ impl Metrics {
             audit_events_total,
             audit_dropped_total,
             audit_write_errors,
+            audit_rotation_errors,
             dns_dropped,
             tracked_health_labels: std::sync::Mutex::new(std::collections::HashSet::new()),
             tracked_pool_labels: std::sync::Mutex::new(std::collections::HashSet::new()),

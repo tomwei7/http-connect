@@ -6,8 +6,9 @@ use prometheus_client::metrics::counter::Counter;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::net::IpAddr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,7 +55,7 @@ pub struct AuditEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conn_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<u64>,
+    pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     #[serde(flatten)]
@@ -175,8 +176,10 @@ enum AuditCmd {
 pub struct AuditLogger {
     pub(crate) dns: DnsAuditConfig,
     pub(crate) http: HttpAuditConfig,
+    instance_id: u128,
     request_seq: AtomicU64,
     write_errors: Counter,
+    rotation_errors: Counter,
     tx: Option<mpsc::Sender<AuditCmd>>,
     recent: Arc<Mutex<VecDeque<AuditEvent>>>,
     recent_capacity: usize,
@@ -193,7 +196,13 @@ impl AuditLogger {
         on_emit: Option<EmitCallback>,
         on_drop: Option<DropCallback>,
     ) -> Result<Arc<Self>> {
-        Self::with_counters(cfg, on_emit, on_drop, Counter::default())
+        Self::with_counters(
+            cfg,
+            on_emit,
+            on_drop,
+            Counter::default(),
+            Counter::default(),
+        )
     }
 
     pub(crate) fn for_runtime(cfg: &AuditConfig, metrics: &Metrics) -> Result<Arc<Self>> {
@@ -212,6 +221,7 @@ impl AuditLogger {
                 drops.inc();
             })),
             metrics.audit_write_errors.clone(),
+            metrics.audit_rotation_errors.clone(),
         )
     }
 
@@ -220,17 +230,32 @@ impl AuditLogger {
         on_emit: Option<EmitCallback>,
         on_drop: Option<DropCallback>,
         write_errors: Counter,
+        rotation_errors: Counter,
     ) -> Result<Arc<Self>> {
+        // A new prefix on each start keeps IDs unique across retained JSONL files.
+        let mut instance_bytes = [0; 16];
+        if cfg.http.enabled {
+            getrandom::fill(&mut instance_bytes).map_err(|e| {
+                Error::Config(format!("failed to initialize audit request IDs: {e}"))
+            })?;
+        }
         let recent_capacity = cfg.recent_capacity.max(50);
         let recent = Arc::new(Mutex::new(VecDeque::with_capacity(recent_capacity)));
 
         let tx = if cfg.enabled {
             let errors = write_errors.clone();
+            let rotations = rotation_errors.clone();
             let path = cfg.path.clone().ok_or_else(|| {
                 Error::Config("audit.enabled is true but audit.path is not set".into())
             })?;
             // Ensure parent directory exists and file can be opened immediately (fail fast!).
-            let writer = open_audit_file(&path)?;
+            let writer = open_audit_file(&path).map_err(|e| {
+                Error::Config(format!(
+                    "failed to open audit log '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            let written_bytes = writer.get_ref().metadata()?.len();
             let max_bytes = cfg.max_size_mb.max(1) * 1024 * 1024;
             let max_backups = cfg.max_backups;
             let (tx, mut rx) = mpsc::channel::<AuditCmd>(cfg.buffer_size.max(64));
@@ -243,11 +268,9 @@ impl AuditLogger {
                         max_bytes,
                         max_backups,
                         writer,
-                        written_bytes: 0,
+                        written_bytes,
+                        rotation_errors: rotations,
                     };
-                    if let Ok(meta) = std::fs::metadata(&state.path) {
-                        state.written_bytes = meta.len();
-                    }
 
                     while let Some(cmd) = rx.blocking_recv() {
                         match cmd {
@@ -255,17 +278,16 @@ impl AuditLogger {
                                 if let Ok(line) = serde_json::to_string(&ev)
                                     && let Err(error) = state.write_line(&line)
                                 {
-                                    let previous = errors.inc();
-                                    if previous == 0 || previous.is_power_of_two() {
-                                        tracing::error!(%error, "audit file write failed");
-                                    }
+                                    report_file_error(&errors, &state.path, "write", error);
                                 }
                             }
                             AuditCmd::Flush(done) => {
                                 let _ = done.send(());
                             }
                             AuditCmd::Reopen => {
-                                state.reopen();
+                                if let Err(error) = state.reopen() {
+                                    tracing::error!(path = %state.path.display(), %error, "failed to reopen audit log");
+                                }
                             }
                         }
                     }
@@ -279,8 +301,10 @@ impl AuditLogger {
         Ok(Arc::new(Self {
             dns: cfg.dns,
             http: cfg.http,
+            instance_id: u128::from_be_bytes(instance_bytes),
             request_seq: AtomicU64::new(1),
             write_errors,
+            rotation_errors,
             tx,
             recent,
             recent_capacity,
@@ -339,24 +363,50 @@ impl AuditLogger {
             .unwrap_or_default()
     }
 
-    pub(crate) fn next_request_id(&self) -> u64 {
-        self.request_seq.fetch_add(1, Ordering::Relaxed)
+    pub(crate) fn next_request_id(&self) -> String {
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{:032x}-{seq}", self.instance_id)
     }
 
     pub fn write_errors(&self) -> u64 {
         self.write_errors.get()
     }
 
+    pub fn rotation_errors(&self) -> u64 {
+        self.rotation_errors.get()
+    }
+
+    pub(crate) async fn finish_shutdown(
+        &self,
+        grace: Duration,
+        wait_for_tasks: impl Future<Output = ()>,
+    ) {
+        let deadline = tokio::time::Instant::now() + grace;
+        if tokio::time::timeout_at(deadline, wait_for_tasks)
+            .await
+            .is_err()
+        {
+            tracing::warn!("shutdown deadline reached while waiting for active tasks");
+        }
+        self.drain_until(deadline).await;
+    }
+
     /// Wait for previously queued writes (each line is flushed by the writer).
-    pub(crate) async fn drain(&self, grace: Duration) {
+    async fn drain_until(&self, deadline: tokio::time::Instant) {
         if let Some(tx) = &self.tx {
             let (done, ack) = tokio::sync::oneshot::channel();
-            let _ = tokio::time::timeout(grace, async {
-                if tx.send(AuditCmd::Flush(done)).await.is_ok() {
-                    let _ = ack.await;
-                }
+            match tokio::time::timeout_at(deadline, async {
+                tx.send(AuditCmd::Flush(done)).await.ok()?;
+                ack.await.ok()
             })
-            .await;
+            .await
+            {
+                Ok(Some(())) => {}
+                Ok(None) => tracing::warn!("audit writer closed before draining"),
+                Err(_) => {
+                    tracing::warn!("shutdown deadline reached before the audit queue drained")
+                }
+            }
         }
     }
 
@@ -371,13 +421,17 @@ struct FileWriterState {
     max_backups: usize,
     writer: BufWriter<File>,
     written_bytes: u64,
+    rotation_errors: Counter,
 }
 
 impl FileWriterState {
     fn write_line(&mut self, line: &str) -> std::io::Result<()> {
         let len = line.len() as u64 + 1;
-        if self.written_bytes + len > self.max_bytes {
-            self.rotate();
+        if self.written_bytes.saturating_add(len) > self.max_bytes
+            && let Err(error) = self.rotate()
+        {
+            // Preserve this event on the open descriptor and retry rotation on the next write.
+            report_file_error(&self.rotation_errors, &self.path, "rotate", error);
         }
         writeln!(self.writer, "{line}")?;
         self.writer.flush()?;
@@ -385,44 +439,61 @@ impl FileWriterState {
         Ok(())
     }
 
-    fn reopen(&mut self) {
-        let _ = self.writer.flush();
-        match open_audit_file(&self.path) {
-            Ok(w) => {
-                self.writer = w;
-                self.written_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-            }
-            Err(e) => {
-                tracing::error!(path = %self.path.display(), error = %e, "failed to reopen audit log file");
-            }
-        }
+    fn reopen(&mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        let writer = open_audit_file(&self.path)?;
+        self.written_bytes = writer.get_ref().metadata()?.len();
+        self.writer = writer;
+        Ok(())
     }
 
-    fn rotate(&mut self) {
-        let _ = self.writer.flush();
-        if self.max_backups > 0 {
-            for i in (1..self.max_backups).rev() {
-                let src = backup_path(&self.path, i);
-                let dst = backup_path(&self.path, i + 1);
-                if src.exists() {
-                    let _ = std::fs::rename(&src, &dst);
-                }
-            }
-            let first = backup_path(&self.path, 1);
-            let _ = std::fs::rename(&self.path, &first);
-        } else {
-            let _ = std::fs::remove_file(&self.path);
+    fn rotate(&mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        // External logrotate or a previous failed reopen may have replaced our file.
+        let active = match std::fs::metadata(&self.path) {
+            Ok(active) => active,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.reopen(),
+            Err(e) => return Err(e),
+        };
+        let open = self.writer.get_ref().metadata()?;
+        if (active.dev(), active.ino()) != (open.dev(), open.ino()) {
+            return self.reopen();
+        }
+        if self.max_backups == 0 {
+            self.writer.get_ref().set_len(0)?;
+            self.written_bytes = 0;
+            return Ok(());
         }
 
-        match open_audit_file(&self.path) {
-            Ok(w) => {
-                self.writer = w;
-                self.written_bytes = 0;
-            }
-            Err(e) => {
-                tracing::error!(path = %self.path.display(), error = %e, "failed to rotate audit log file");
+        // Move only the contiguous backups that must shift to free slot 1. If a
+        // previous rotation stopped midway, reuse the resulting gap on retry.
+        let mut last = 0;
+        for i in 1..=self.max_backups {
+            let src = backup_path(&self.path, i);
+            match std::fs::symlink_metadata(&src) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(io::Error::other(format!(
+                        "backup path is a directory: {}",
+                        src.display()
+                    )));
+                }
+                Ok(_) => last = i,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
             }
         }
+        for i in (1..=last.min(self.max_backups - 1)).rev() {
+            std::fs::rename(backup_path(&self.path, i), backup_path(&self.path, i + 1))?;
+        }
+        std::fs::rename(&self.path, backup_path(&self.path, 1))?;
+        self.reopen()
+    }
+}
+
+fn report_file_error(counter: &Counter, path: &Path, operation: &str, error: io::Error) {
+    let previous = counter.inc();
+    if previous == 0 || previous.is_power_of_two() {
+        tracing::error!(path = %path.display(), operation, %error, "audit log operation failed");
     }
 }
 
@@ -432,27 +503,13 @@ fn backup_path(base: &Path, idx: usize) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn open_audit_file(path: &Path) -> Result<BufWriter<File>> {
+fn open_audit_file(path: &Path) -> io::Result<BufWriter<File>> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            Error::Config(format!(
-                "failed to create audit log directory '{}': {e}",
-                parent.display()
-            ))
-        })?;
+        std::fs::create_dir_all(parent)?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| {
-            Error::Config(format!(
-                "failed to open audit log file '{}': {e}",
-                path.display()
-            ))
-        })?;
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
     Ok(BufWriter::new(file))
 }
 
@@ -472,6 +529,85 @@ mod tests {
         assert_eq!(logger.recent(10).len(), 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_uses_one_deadline_for_tasks_and_queued_writes() {
+        let mut logger = AuditLogger::new(&AuditConfig::default(), None, None).unwrap();
+        let (tx, _stalled_writer) = mpsc::channel(1);
+        Arc::get_mut(&mut logger).unwrap().tx = Some(tx);
+        let started = tokio::time::Instant::now();
+        let grace = Duration::from_secs(10);
+        logger
+            .finish_shutdown(grace, tokio::time::sleep(Duration::from_secs(8)))
+            .await;
+        assert_eq!(started.elapsed(), grace);
+    }
+
+    #[test]
+    fn rotation_keeps_only_the_configured_number_of_backups() {
+        for max_backups in [0, 1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("audit.jsonl");
+            let mut state = FileWriterState {
+                writer: open_audit_file(&path).unwrap(),
+                path: path.clone(),
+                max_bytes: 2,
+                max_backups,
+                written_bytes: 0,
+                rotation_errors: Counter::default(),
+            };
+            for line in ["a", "b", "c", "d"] {
+                state.write_line(line).unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "d\n");
+            for (offset, expected) in ["c\n", "b\n"].iter().take(max_backups).enumerate() {
+                assert_eq!(
+                    std::fs::read_to_string(backup_path(&path, offset + 1)).unwrap(),
+                    *expected
+                );
+            }
+            assert!(!backup_path(&path, max_backups + 1).exists());
+            assert_eq!(state.rotation_errors.get(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_preserves_events_and_retries_after_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let backup = backup_path(&path, 1);
+        File::create(&path).unwrap().set_len(1024 * 1024).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        let metrics = Metrics::new();
+        let logger = AuditLogger::for_runtime(
+            &AuditConfig {
+                enabled: true,
+                path: Some(path.clone()),
+                max_size_mb: 1,
+                max_backups: 2,
+                ..Default::default()
+            },
+            &metrics,
+        )
+        .unwrap();
+        logger.record(AuditEvent::new("client", "first", "ok"));
+        logger
+            .drain_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
+        assert_eq!(metrics.audit_rotation_errors.get(), 1);
+        assert_eq!(logger.write_errors(), 0);
+        std::fs::remove_dir(&backup).unwrap();
+        logger.record(AuditEvent::new("client", "second", "ok"));
+        logger
+            .drain_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
+        let old = std::fs::read(backup).unwrap();
+        let first: serde_json::Value = serde_json::from_slice(&old[1024 * 1024..]).unwrap();
+        let second: serde_json::Value = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+        assert_eq!(first["event"], "first");
+        assert_eq!(second["event"], "second");
+        assert_eq!(logger.rotation_errors(), 1);
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn disk_write_errors_are_counted_separately_from_queue_drops() {
@@ -486,7 +622,9 @@ mod tests {
         )
         .unwrap();
         logger.record(AuditEvent::new("client", "http_request", "responded"));
-        logger.drain(Duration::from_secs(2)).await;
+        logger
+            .drain_until(tokio::time::Instant::now() + std::time::Duration::from_secs(2))
+            .await;
         assert_eq!(logger.write_errors(), 1);
         assert_eq!(logger.dropped_count(), 0);
         assert_eq!(logger.recent(1).len(), 1);

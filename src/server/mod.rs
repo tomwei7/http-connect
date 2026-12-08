@@ -291,13 +291,12 @@ impl ServerRuntime {
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
         self.conn_tracker.close();
-        let grace = self.cfg.relay.shutdown_grace;
-        let _ = tokio::time::timeout(grace, async {
-            while self.tasks.join_next().await.is_some() {}
-            self.conn_tracker.wait().await;
-        })
-        .await;
-        self.audit.drain(grace).await;
+        self.audit
+            .finish_shutdown(self.cfg.relay.shutdown_grace, async {
+                while self.tasks.join_next().await.is_some() {}
+                self.conn_tracker.wait().await;
+            })
+            .await;
     }
 }
 

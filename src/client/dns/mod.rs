@@ -17,7 +17,7 @@ use outbound::{QueryContext, Resolver};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -104,14 +104,7 @@ impl Listener {
                 }
                 received = self.udp.recv(&mut buffer) => {
                     let Ok(meta) = received else { continue };
-                    if !self.service.config.permits(meta.addr) {
-                        self.service.drop_input("udp", "acl_denied");
-                        continue;
-                    }
-                    // Linux GRO can deliver several datagrams in one read.
-                    for data in buffer[..meta.len].chunks(meta.stride.max(1)) {
-                        self.receive_udp(data, meta, &mut tasks);
-                    }
+                    self.receive_batch(&buffer[..meta.len], meta, &mut tasks);
                 }
                 accepted = self.tcp.accept() => {
                     let Ok((stream, peer)) = accepted else {
@@ -119,14 +112,14 @@ impl Listener {
                         continue;
                     };
                     if !self.service.config.permits(peer) {
-                        self.service.drop_input("tcp", "acl_denied");
+                        self.service.drop_input("tcp", "acl_denied", 1);
                         continue;
                     }
                     if let Ok(permit) = clients.clone().try_acquire_owned() {
                         let svc = self.service.clone();
                         tasks.spawn(async move { let _client = permit; svc.serve_tcp(stream, peer).await; });
                     } else {
-                        self.service.drop_input("tcp", "connection_limit");
+                        self.service.drop_input("tcp", "connection_limit", 1);
                     }
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
@@ -135,6 +128,21 @@ impl Listener {
         tasks.shutdown().await;
         if let Some(pool) = self.service.reloader.generation().dns_pool.get() {
             pool.close().await;
+        }
+    }
+
+    fn receive_batch(&self, bytes: &[u8], meta: quinn::udp::RecvMeta, tasks: &mut JoinSet<()>) {
+        let stride = meta.stride.max(1);
+        // A GRO batch contains multiple datagrams; an empty datagram still counts as one.
+        if !self.service.config.permits(meta.addr) {
+            let count = bytes.len().div_ceil(stride).max(1);
+            self.service.drop_input("udp", "acl_denied", count as u64);
+        } else if bytes.is_empty() {
+            self.service.drop_input("udp", "invalid", 1);
+        } else {
+            for data in bytes.chunks(stride) {
+                self.receive_udp(data, meta, tasks);
+            }
         }
     }
 
@@ -155,15 +163,13 @@ impl Listener {
                         timeout_at(start + svc.config.timeout, socket.reply(&meta, &reply)).await,
                         Ok(Ok(()))
                     );
-                    svc.finish_audit(audit, &reply, sent);
+                    Service::finish_delivery(audit, sent);
                 });
             }
             Admission::Reply(reply, reason) => {
-                if let Some(audit) = &mut audit {
-                    audit.event().reason = Some(reason);
-                }
+                self.service.audit_reply(&mut audit, &reply, reason);
                 let sent = self.udp.try_reply(&meta, &reply).is_ok();
-                self.service.finish_audit(audit, &reply, sent);
+                Service::finish_delivery(audit, sent);
             }
         }
     }
@@ -200,17 +206,25 @@ impl Service {
         Some(PendingAudit::new(&self.audit, start.into_std(), event))
     }
 
-    fn finish_audit(&self, audit: Option<PendingAudit>, reply: &[u8], sent: bool) {
-        if let Some(mut audit) = audit {
+    fn audit_reply(&self, audit: &mut Option<PendingAudit>, reply: &[u8], reason: &'static str) {
+        if let Some(audit) = audit {
             let event = audit.event();
-            event.status = if sent { "responded" } else { "write_failed" }.into();
+            event.reason = Some(reason);
             let fields = event.dns.as_mut().expect("DNS audit fields");
             wire::audit_response(reply, fields, self.audit.dns.include_answer_ips);
-            fields.delivery = if sent { "sent" } else { "write_failed" };
         }
     }
 
-    fn drop_input(&self, inbound: &'static str, result: &'static str) {
+    fn finish_delivery(audit: Option<PendingAudit>, sent: bool) {
+        if let Some(mut audit) = audit {
+            let event = audit.event();
+            event.status = if sent { "responded" } else { "write_failed" }.into();
+            event.dns.as_mut().expect("DNS audit fields").delivery =
+                if sent { "sent" } else { "write_failed" };
+        }
+    }
+
+    fn drop_input(&self, inbound: &'static str, result: &'static str, count: u64) {
         self.metrics
             .dns_dropped
             .get_or_create(&DnsLabels {
@@ -218,7 +232,7 @@ impl Service {
                 resolver: self.resolver.transport(),
                 result,
             })
-            .inc();
+            .inc_by(count);
     }
 
     fn record(&self, inbound: &'static str, result: &'static str, start: Instant) {
@@ -243,7 +257,7 @@ impl Service {
         let (request, permit) = match admission {
             Ok(admitted) => admitted,
             Err(Reject::Drop) => {
-                self.drop_input(inbound, "invalid");
+                self.drop_input(inbound, "invalid", 1);
                 return None;
             }
             Err(Reject::Reply(reply, kind)) => {
@@ -298,18 +312,25 @@ impl Service {
         });
         let (reply, kind) = result.unwrap_or_else(|kind| (request.servfail(), kind));
         self.record(inbound, kind, start);
-        if let Some(audit) = audit {
-            audit.event().reason = Some(kind);
-        }
+        self.audit_reply(audit, &reply, kind);
         reply
     }
 
-    async fn serve_tcp(&self, mut stream: TcpStream, peer: SocketAddr) {
+    async fn serve_tcp(
+        &self,
+        mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        peer: SocketAddr,
+    ) {
         loop {
             let bytes = match timeout(self.config.timeout, read_frame(&mut stream)).await {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    self.drop_input("tcp", "invalid_frame");
+                Ok(Ok(Some(bytes))) => bytes,
+                Ok(Err(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    self.drop_input("tcp", "invalid_frame", 1);
                     return;
                 }
                 _ => return,
@@ -325,9 +346,7 @@ impl Service {
                         .await
                 }
                 Admission::Reply(reply, reason) => {
-                    if let Some(audit) = &mut audit {
-                        audit.event().reason = Some(reason);
-                    }
+                    self.audit_reply(&mut audit, &reply, reason);
                     reply
                 }
             };
@@ -339,10 +358,125 @@ impl Service {
                 .await,
                 Ok(Ok(()))
             );
-            self.finish_audit(audit, &reply, sent);
+            Self::finish_delivery(audit, sent);
             if !sent {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::config::{UpstreamsConfig, UpstreamsSource};
+    use crate::client::upstream::UpstreamManager;
+    use crate::common_config::{AuditConfig, DnsAuditConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    async fn listener() -> Listener {
+        let config = DnsConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resolver: "tcp://127.0.0.1:53".into(),
+            ..Default::default()
+        };
+        let cfg: UpstreamsConfig =
+            toml::from_str("[[upstreams]]\nname='test'\nprotocol='http1'\naddress='127.0.0.1:1'")
+                .unwrap();
+        let metrics = Metrics::new();
+        let audit = AuditLogger::for_runtime(
+            &AuditConfig {
+                dns: DnsAuditConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &metrics,
+        )
+        .unwrap();
+        let reloader = UpstreamsReloader::new(
+            UpstreamsSource::Inline,
+            UpstreamManager::from_config(&cfg).unwrap(),
+            metrics.clone(),
+            audit.clone(),
+        );
+        Listener::bind(config, reloader, metrics, audit)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_tcp_write_retains_the_completed_reply() {
+        let listener = listener().await;
+        let (mut client, stream) = duplex(1);
+        let service = listener.service.clone();
+        let peer = listener.addr;
+        let task = tokio::spawn(async move { service.serve_tcp(stream, peer).await });
+        // An AXFR question has an immediate REFUSED reply, without an upstream.
+        let query = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 252, 0, 1];
+        timeout(Duration::from_secs(2), async {
+            write_frame(&mut client, &query).await.unwrap();
+            client.read_u8().await.unwrap();
+        })
+        .await
+        .unwrap();
+        // The body cannot fit in the one-byte duplex buffer.
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let event = listener
+            .service
+            .audit
+            .recent_filtered(1, Some("dns_query"))
+            .pop()
+            .unwrap();
+        let dns = event.dns.unwrap();
+        assert_eq!(event.status, "cancelled");
+        assert_eq!(event.reason, Some("unsupported"));
+        assert_eq!(dns.delivery, "no_reply");
+        assert_eq!(dns.rcode.as_deref(), Some("REFUSED"));
+        assert_eq!(dns.answer_count, Some(0));
+        assert_eq!(dns.truncated, Some(false));
+    }
+
+    #[tokio::test]
+    async fn dropped_inputs_count_datagrams_and_incomplete_tcp_frames() {
+        let listener = listener().await;
+        let mut tasks = JoinSet::new();
+        let denied = quinn::udp::RecvMeta {
+            addr: "192.0.2.1:53".parse().unwrap(),
+            stride: 12,
+            ..Default::default()
+        };
+        listener.receive_batch(&[0; 30], denied, &mut tasks);
+        listener.receive_batch(
+            &[],
+            quinn::udp::RecvMeta {
+                addr: listener.addr,
+                ..Default::default()
+            },
+            &mut tasks,
+        );
+        for bytes in [&[][..], &[0], &[0, 16, 0]] {
+            let (mut client, stream) = duplex(32);
+            client.write_all(bytes).await.unwrap();
+            client.shutdown().await.unwrap();
+            listener.service.serve_tcp(stream, listener.addr).await;
+        }
+        let dropped = |inbound, result| {
+            listener
+                .service
+                .metrics
+                .dns_dropped
+                .get_or_create(&DnsLabels {
+                    inbound,
+                    resolver: "tcp",
+                    result,
+                })
+                .get()
+        };
+        assert_eq!(dropped("udp", "acl_denied"), 3);
+        assert_eq!(dropped("udp", "invalid"), 1);
+        assert_eq!(dropped("tcp", "invalid_frame"), 2);
     }
 }

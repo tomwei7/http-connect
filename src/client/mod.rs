@@ -262,14 +262,13 @@ impl ClientRuntime {
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
         self.conn_tracker.close();
-        let grace = self.cfg.main.relay.shutdown_grace;
-        let _ = tokio::time::timeout(grace, async {
-            while self.tasks.join_next().await.is_some() {}
-            self.reloader.wait_health_checks_stopped().await;
-            self.conn_tracker.wait().await;
-        })
-        .await;
-        self.audit.drain(grace).await;
+        self.audit
+            .finish_shutdown(self.cfg.main.relay.shutdown_grace, async {
+                while self.tasks.join_next().await.is_some() {}
+                self.reloader.wait_health_checks_stopped().await;
+                self.conn_tracker.wait().await;
+            })
+            .await;
         if let Some(mut guard) = self.iptables_guard.take() {
             guard.cleanup();
         }
@@ -323,14 +322,19 @@ pub async fn handle_client_stream<S>(
         cancel,
     };
     if let Ok(connected) = flow.connect(&target, total_start).await {
-        flow.relay(prefixed_stream, target, connected, total_start)
-            .await;
+        flow.relay(
+            std::future::ready(Ok(prefixed_stream)),
+            target,
+            connected,
+            total_start,
+        )
+        .await;
     }
 }
 
 #[derive(Clone)]
 struct ClientFlow {
-    request_id: Option<u64>,
+    request_id: Option<String>,
     inbound: InboundConfig,
     peer_addr: SocketAddr,
     orig_dst: Option<SocketAddr>,
@@ -370,7 +374,7 @@ impl ClientFlow {
                     .inc();
 
                 let mut ev = AuditEvent::new("client", "connect_failed", "upstream_error");
-                ev.request_id = self.request_id;
+                ev.request_id.clone_from(&self.request_id);
                 ev.inbound = Some(self.inbound.name.clone());
                 ev.mode = Some(self.inbound.mode.as_str().into());
                 ev.client_addr = Some(self.peer_addr.to_string());
@@ -388,7 +392,7 @@ impl ClientFlow {
 
     async fn relay<S: AsyncRead + AsyncWrite + Unpin + Send>(
         &self,
-        stream: S,
+        downstream: impl Future<Output = Result<S>>,
         target: TargetAddr,
         connected: ConnectedTunnel,
         total_start: Instant,
@@ -399,6 +403,10 @@ impl ClientFlow {
                 connected,
                 total_start,
                 |remote, counters, cancel| async move {
+                    let stream = tokio::select! {
+                        result = downstream => result?,
+                        _ = cancel.cancelled() => return Err(Error::Terminated),
+                    };
                     relay_bidirectional(stream, remote, self.relay_opts, counters, cancel)
                         .await
                         .map(|_| ())
@@ -538,7 +546,7 @@ impl ClientFlow {
             .observe(duration_ms as f64 / 1000.0);
 
         let mut ev = AuditEvent::new("client", event_name, status_str);
-        ev.request_id = self.request_id;
+        ev.request_id.clone_from(&self.request_id);
         ev.conn_id = Some(conn_id);
         ev.inbound = Some(self.inbound.name.clone());
         ev.mode = Some(self.inbound.mode.as_str().into());
