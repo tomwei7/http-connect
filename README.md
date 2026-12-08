@@ -105,6 +105,35 @@ response interrupts the download. TCP resets release the upstream immediately. A
 FIN alone leaves the response readable, so a silent origin can keep that request alive
 until the configured relay idle timeout.
 
+### Forward DNS over a CONNECT proxy
+
+Add a `[dns]` section to the client configuration to serve DNS on **UDP and TCP at the same address**. This minimal configuration runs DNS on its own. You can also add the section alongside existing `[[inbounds]]` listeners.
+
+```toml
+upstreams_file = "./upstreams.toml"
+
+[dns]
+listen = "127.0.0.1:1053"
+resolver = "https://dns.example.net/dns-query"
+timeout = "5s"
+max_inflight = 128
+```
+
+Replace the example URL with your resolver. Use `https://host/path` for DNS over HTTPS (HTTP/2 POST) or `tcp://host:53` for a TCP resolver reachable from the proxy. Both use the configured CONNECT proxy, its credentials and routing policy. The proxy's destination ACL must permit the resolver's address and port. For DoH, the client verifies the resolver's TLS certificate inside the tunnel. Set `dns.ca_cert` for a private CA. With DNS/TCP, the proxy-to-resolver leg is plaintext.
+
+```sh
+hc-client --config client.toml
+# From another terminal
+dig @127.0.0.1 -p 1053 example.org A
+dig @127.0.0.1 -p 1053 example.org AAAA +tcp
+```
+
+- The default listen address is `127.0.0.1:1053`. To serve a LAN, bind its address and set `allow_clients = ["192.168.20.0/24"]` to the intended source networks. Both transports enforce the list.
+- UDP replies respect the client's EDNS size (512 bytes without EDNS, up to 1232 with EDNS). Clients can retry truncated answers over TCP on the same port.
+- Each standard, single-question query shares one deadline across proxy selection, pool wait and resolver I/O. Exhausted capacity and transport failures yield `SERVFAIL`. Resolver replies, including `NXDOMAIN`, retain their DNS semantics.
+- Reloading the external upstreams file switches new queries to the new proxies and lets current queries finish. Restart the client after changing `[dns]`. Query metrics are available at the existing admin `/metrics` endpoint.
+- To use an OS nameserver that expects port 53, listen on an available local port 53 or point the existing DNS service at port 1053. If the OS resolves names through this listener, configure the CONNECT proxy address as an IP with the appropriate proxy `tls.sni`, or supply a static host mapping for that proxy.
+
 ### Hot Reload External Upstreams
 ```bash
 # Trigger via SIGHUP

@@ -65,6 +65,15 @@ bypass_fwmark = 0x1               # must match upstream fwmark to prevent routin
 tproxy_mark = 0x10
 tproxy_route_table = 100
 
+# Optional DNS service. It can also run on its own with upstreams_file and no transparent inbounds.
+# [dns]
+# listen = "127.0.0.1:1053"       # UDP and TCP
+# resolver = "https://dns.example.net/dns-query"    # or "tcp://10.0.0.53:53"
+# timeout = "5s"
+# max_inflight = 128
+# ca_cert = "./resolver-ca.pem"   # private CA for DoH
+# allow_clients = ["192.168.20.0/24"]  # required for a non-loopback listener
+
 [[inbounds]]
 name = "tproxy-v4"
 mode = "tproxy"                   # redirect | tproxy
