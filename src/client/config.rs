@@ -577,6 +577,17 @@ pub enum BalanceStrategy {
     Weighted,
 }
 
+impl BalanceStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BalanceStrategy::Failover => "failover",
+            BalanceStrategy::RoundRobin => "round_robin",
+            BalanceStrategy::LeastConn => "least_conn",
+            BalanceStrategy::Weighted => "weighted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpstreamProtocol {
@@ -1458,5 +1469,19 @@ protocol = "http1"
 "#;
         let err = UpstreamsConfig::parse_str(unknown_field, Path::new(".")).unwrap_err();
         assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn balance_strategy_as_str_matches_serde() {
+        for (variant, expected) in [
+            (BalanceStrategy::Failover, "failover"),
+            (BalanceStrategy::RoundRobin, "round_robin"),
+            (BalanceStrategy::LeastConn, "least_conn"),
+            (BalanceStrategy::Weighted, "weighted"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            let serialized = serde_json::to_string(&variant).unwrap();
+            assert_eq!(serialized, format!("\"{expected}\""));
+        }
     }
 }

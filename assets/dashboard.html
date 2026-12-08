@@ -7,417 +7,434 @@
 <title>http-connect Dashboard</title>
 <script>
 (function () {
-  const saved = localStorage.getItem('hc_theme');
-  if (saved === 'light' || saved === 'dark') {
-    document.documentElement.setAttribute('data-theme', saved);
+  var saved = null;
+  try { saved = localStorage.getItem('hc_theme'); } catch (_) {}
+  var mode = (saved === 'classic' || saved === 'dark' || saved === 'auto') ? saved : 'classic';
+  var resolved = mode;
+  if (mode === 'auto') {
+    resolved = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'classic';
   }
+  document.documentElement.setAttribute('data-theme-pref', mode);
+  document.documentElement.setAttribute('data-theme', resolved);
 })();
 </script>
-<link rel="stylesheet" href="/assets/pico.min.css" />
 <style>
-  :root {
-    --pico-font-family-sans-serif: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
-    --pico-font-family-monospace: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
-    --pico-font-size: 14px;
-    --pico-line-height: 1.45;
-    --pico-border-radius: 8px;
-    --pico-spacing: 0.75rem;
-    --pico-typography-spacing-vertical: 0.5rem;
+  :root,
+  [data-theme="classic"] {
+    --hp-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --hp-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
 
-    /* Minimalist Light Palette (Neutral Zinc) */
-    --pico-background-color: #fafafa;
-    --pico-color: #18181b;
-    --pico-h1-color: #18181b;
-    --pico-h2-color: #18181b;
-    --pico-muted-color: #71717a;
-    --pico-muted-border-color: #e4e4e7;
-    --pico-card-background-color: #ffffff;
-    --pico-card-border-color: #e4e4e7;
-    --pico-card-box-shadow: 0 1px 2px rgba(9, 9, 11, 0.04);
-    --pico-table-border-color: #f4f4f5;
-    --pico-table-row-stripped-background-color: transparent;
-    --pico-primary: #18181b;
-    --pico-primary-hover: #27272a;
-    --pico-primary-focus: rgba(24, 24, 27, 0.12);
-    --pico-primary-inverse: #fafafa;
-    --pico-form-element-background-color: #ffffff;
-    --pico-form-element-border-color: #e4e4e7;
-    --pico-form-element-active-border-color: #a1a1aa;
-    --pico-form-element-color: #18181b;
-    --pico-form-element-placeholder-color: #a1a1aa;
+    --hp-bg: #f6f7f8;
+    --hp-panel: #ffffff;
+    --hp-text: #111111;
+    --hp-muted: #555555;
+    --hp-border: #b8bec6;
+    --hp-grid: #d4d8de;
+    --hp-section-bg: #2f4b6e;
+    --hp-section-fg: #ffffff;
+    --hp-thead-bg: #e4e9ef;
+    --hp-thead-sub-bg: #f1f4f7;
+    --hp-thead-fg: #1b2430;
 
-    --hc-surface: #ffffff;
-    --hc-surface-subtle: #f4f4f5;
-    --hc-surface-hover: #f4f4f5;
-    --hc-border: #e4e4e7;
-    --hc-border-subtle: #f0f0f2;
-    --hc-text: #18181b;
-    --hc-muted: #71717a;
-    --hc-ok: #16a34a;
-    --hc-warn: #d97706;
-    --hc-err: #dc2626;
-    --hc-tx: #2563eb;
-    --hc-rx: #10b981;
-    --hc-grid: rgba(24, 24, 27, 0.08);
-    --hc-crosshair: rgba(24, 24, 27, 0.25);
-  }
+    /* Classic HAProxy semantic row tints */
+    --hp-frontend-bg: #e7f1fb;
+    --hp-up-bg: #c8f7c8;
+    --hp-up-alt-bg: #d9fad9;
+    --hp-warn-bg: #fff2a6;
+    --hp-down-bg: #ffbab5;
+    --hp-idle-bg: #eeeeee;
+    --hp-backend-bg: #dde4ec;
+    --hp-row-hover: #fff8c2;
 
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      --pico-background-color: #09090b;
-      --pico-color: #f4f4f5;
-      --pico-h1-color: #fafafa;
-      --pico-h2-color: #fafafa;
-      --pico-muted-color: #a1a1aa;
-      --pico-muted-border-color: #27272a;
-      --pico-card-background-color: #111114;
-      --pico-card-border-color: #27272a;
-      --pico-card-box-shadow: none;
-      --pico-table-border-color: #1f1f23;
-      --pico-primary: #fafafa;
-      --pico-primary-hover: #e4e4e7;
-      --pico-primary-focus: rgba(250, 250, 250, 0.14);
-      --pico-primary-inverse: #09090b;
-      --pico-form-element-background-color: #09090b;
-      --pico-form-element-border-color: #27272a;
-      --pico-form-element-active-border-color: #52525b;
-      --pico-form-element-color: #f4f4f5;
-      --pico-form-element-placeholder-color: #71717a;
+    --hp-btn-bg: #f3f4f6;
+    --hp-btn-border: #9ca3af;
+    --hp-btn-hover: #e5e7eb;
+    --hp-input-bg: #ffffff;
+    --hp-bar-input-bg: #ffffff;
+    --hp-bar-input-fg: #111111;
+    --hp-bar-input-border: rgba(255, 255, 255, 0.45);
+    --hp-tab-active-bg: #ffffff;
+    --hp-tab-active-fg: #111111;
+    --hp-tag-bg: #f3f4f6;
+    --hp-tag-border: #cbd5e1;
 
-      --hc-surface: #111114;
-      --hc-surface-subtle: #18181b;
-      --hc-surface-hover: #1c1c21;
-      --hc-border: #27272a;
-      --hc-border-subtle: #1f1f23;
-      --hc-text: #f4f4f5;
-      --hc-muted: #a1a1aa;
-      --hc-ok: #22c55e;
-      --hc-warn: #f59e0b;
-      --hc-err: #f87171;
-      --hc-tx: #60a5fa;
-      --hc-rx: #34d399;
-      --hc-grid: rgba(244, 244, 245, 0.08);
-      --hc-crosshair: rgba(244, 244, 245, 0.28);
-    }
+    --hp-ok-fg: #14532d;
+    --hp-ok-dot: #16a34a;
+    --hp-warn-fg: #78350f;
+    --hp-warn-dot: #d97706;
+    --hp-err-fg: #7f1d1d;
+    --hp-err-dot: #dc2626;
+    --hp-tx: #1d4ed8;
+    --hp-rx: #047857;
+    --hp-tx-bar: #60a5fa;
+    --hp-rx-bar: #34d399;
+    --hp-chart-grid: rgba(0, 0, 0, 0.12);
+    --hp-crosshair: rgba(0, 0, 0, 0.35);
+    --hp-backdrop: rgba(15, 23, 42, 0.45);
   }
 
   [data-theme="dark"] {
-    --pico-background-color: #09090b;
-    --pico-color: #f4f4f5;
-    --pico-h1-color: #fafafa;
-    --pico-h2-color: #fafafa;
-    --pico-muted-color: #a1a1aa;
-    --pico-muted-border-color: #27272a;
-    --pico-card-background-color: #111114;
-    --pico-card-border-color: #27272a;
-    --pico-card-box-shadow: none;
-    --pico-table-border-color: #1f1f23;
-    --pico-primary: #fafafa;
-    --pico-primary-hover: #e4e4e7;
-    --pico-primary-focus: rgba(250, 250, 250, 0.14);
-    --pico-primary-inverse: #09090b;
-    --pico-form-element-background-color: #09090b;
-    --pico-form-element-border-color: #27272a;
-    --pico-form-element-active-border-color: #52525b;
-    --pico-form-element-color: #f4f4f5;
-    --pico-form-element-placeholder-color: #71717a;
+    --hp-bg: #0e1217;
+    --hp-panel: #151b23;
+    --hp-text: #e6edf3;
+    --hp-muted: #8b949e;
+    --hp-border: #30363d;
+    --hp-grid: #262c36;
+    --hp-section-bg: #1f3550;
+    --hp-section-fg: #f0f6fc;
+    --hp-thead-bg: #1c2430;
+    --hp-thead-sub-bg: #161d27;
+    --hp-thead-fg: #c9d1d9;
 
-    --hc-surface: #111114;
-    --hc-surface-subtle: #18181b;
-    --hc-surface-hover: #1c1c21;
-    --hc-border: #27272a;
-    --hc-border-subtle: #1f1f23;
-    --hc-text: #f4f4f5;
-    --hc-muted: #a1a1aa;
-    --hc-ok: #22c55e;
-    --hc-warn: #f59e0b;
-    --hc-err: #f87171;
-    --hc-tx: #60a5fa;
-    --hc-rx: #34d399;
-    --hc-grid: rgba(244, 244, 245, 0.08);
-    --hc-crosshair: rgba(244, 244, 245, 0.28);
+    --hp-frontend-bg: rgba(56, 139, 253, 0.14);
+    --hp-up-bg: rgba(46, 160, 67, 0.22);
+    --hp-up-alt-bg: rgba(46, 160, 67, 0.15);
+    --hp-warn-bg: rgba(210, 153, 34, 0.25);
+    --hp-down-bg: rgba(248, 81, 73, 0.25);
+    --hp-idle-bg: rgba(110, 118, 129, 0.14);
+    --hp-backend-bg: #1e2836;
+    --hp-row-hover: rgba(210, 153, 34, 0.22);
+
+    --hp-btn-bg: #21262d;
+    --hp-btn-border: #3b434d;
+    --hp-btn-hover: #30363d;
+    --hp-input-bg: #0e1217;
+    --hp-bar-input-bg: #0e1217;
+    --hp-bar-input-fg: #e6edf3;
+    --hp-bar-input-border: #4b5563;
+    --hp-tab-active-bg: #0e1217;
+    --hp-tab-active-fg: #f0f6fc;
+    --hp-tag-bg: #21262d;
+    --hp-tag-border: #3b434d;
+
+    --hp-ok-fg: #7ee787;
+    --hp-ok-dot: #3fb950;
+    --hp-warn-fg: #f2cc60;
+    --hp-warn-dot: #d29922;
+    --hp-err-fg: #ffa198;
+    --hp-err-dot: #f85149;
+    --hp-tx: #58a6ff;
+    --hp-rx: #3fb950;
+    --hp-tx-bar: #58a6ff;
+    --hp-rx-bar: #3fb950;
+    --hp-chart-grid: rgba(255, 255, 255, 0.1);
+    --hp-crosshair: rgba(255, 255, 255, 0.35);
+    --hp-backdrop: rgba(0, 0, 0, 0.65);
   }
 
   * { box-sizing: border-box; }
-  body {
+  html, body {
     margin: 0;
+    padding: 0;
     min-height: 100vh;
-    background: var(--pico-background-color);
-    color: var(--hc-text);
+    background: var(--hp-bg);
+    color: var(--hp-text);
+    font-family: var(--hp-font-sans);
+    font-size: 12px;
+    line-height: 1.38;
     -webkit-font-smoothing: antialiased;
   }
 
-  /* Top Navigation Bar */
-  header.topbar {
-    position: sticky;
-    top: 0;
-    z-index: 20;
-    padding: 0;
-    background: color-mix(in srgb, var(--hc-surface) 88%, transparent);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--hc-border);
+  .mono {
+    font-family: var(--hp-font-mono);
+    font-variant-numeric: tabular-nums;
   }
-  .topbar-inner {
-    max-width: 1320px;
+  .muted { color: var(--hp-muted); }
+  .bold { font-weight: 700; }
+  .ok-fg { color: var(--hp-ok-fg); }
+  .warn-fg { color: var(--hp-warn-fg); }
+  .err-fg { color: var(--hp-err-fg); }
+  .tx-fg { color: var(--hp-tx); }
+  .rx-fg { color: var(--hp-rx); }
+  .hidden { display: none !important; }
+  .truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Page Wrapper */
+  .page {
+    max-width: 1560px;
     margin: 0 auto;
-    padding: 0 20px;
-    min-height: 54px;
+    padding: 8px 12px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Top Title & Action Bar */
+  header.topbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 8px;
+    padding-bottom: 6px;
+    border-bottom: 2px solid var(--hp-section-bg);
   }
-  .brand-group {
+  .title-group {
     display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
   }
-  .brand-mark {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    background: var(--hc-text);
-    color: var(--pico-background-color);
-    flex-shrink: 0;
-  }
-  .brand-title {
+  .title-group h1 {
     margin: 0;
-    font-size: 15px;
-    font-weight: 650;
-    letter-spacing: -0.02em;
-    line-height: 1;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
   }
-  .sep {
-    color: var(--hc-border);
-    user-select: none;
-  }
-  .meta-chip {
+  .live-chip {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--hc-muted);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+    gap: 5px;
+    font-weight: 600;
   }
-  .meta-chip.mono { font-family: var(--pico-font-family-monospace); }
-
-  .status-dot {
+  .dot {
     display: inline-block;
-    width: 7px;
-    height: 7px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
-    background: var(--hc-muted);
+    background: var(--hp-muted);
     flex-shrink: 0;
   }
-  .status-dot.ok { background: var(--hc-ok); }
-  .status-dot.warn { background: var(--hc-warn); }
-  .status-dot.err { background: var(--hc-err); }
+  .dot.ok { background: var(--hp-ok-dot); }
+  .dot.warn { background: var(--hp-warn-dot); }
+  .dot.err { background: var(--hp-err-dot); }
 
   .toolbar {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+
+  /* Classic Utilitarian Buttons & Inputs */
+  .hp-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 2px 8px;
+    margin: 0;
+    background: var(--hp-btn-bg);
+    color: var(--hp-text);
+    border: 1px solid var(--hp-btn-border);
+    border-radius: 2px;
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.4;
+    text-decoration: none;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .hp-btn:hover:not(:disabled) {
+    background: var(--hp-btn-hover);
+  }
+  .hp-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .hp-btn.primary {
+    background: var(--hp-section-bg);
+    color: var(--hp-section-fg);
+    border-color: var(--hp-section-bg);
+    font-weight: 600;
+  }
+  .hp-btn.primary:hover:not(:disabled) {
+    filter: brightness(1.1);
+  }
+  .hp-btn.danger {
+    color: var(--hp-err-fg);
+    border-color: var(--hp-err-fg);
+    background: var(--hp-panel);
+    padding: 1px 6px;
+    font-weight: 600;
+  }
+  .hp-btn.danger:hover:not(:disabled) {
+    background: var(--hp-down-bg);
+  }
+  .hp-input,
+  .hp-select {
+    background: var(--hp-input-bg);
+    color: var(--hp-text);
+    border: 1px solid var(--hp-btn-border);
+    border-radius: 2px;
+    padding: 2px 6px;
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .hp-input:focus,
+  .hp-select:focus {
+    outline: 1px solid var(--hp-section-bg);
+    border-color: var(--hp-section-bg);
+  }
+  .hp-tag {
+    display: inline-block;
+    padding: 0 4px;
+    border: 1px solid var(--hp-tag-border);
+    background: var(--hp-tag-bg);
+    border-radius: 2px;
+    font-size: 11px;
+    line-height: 1.35;
+  }
+  .hp-swatch {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border: 1px solid var(--hp-border);
+    vertical-align: -2px;
+    margin-right: 4px;
+    flex-shrink: 0;
+  }
+  .hp-bar-swatch {
+    display: inline-block;
+    width: 12px;
+    height: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.8);
+    vertical-align: 1px;
+    margin-right: 4px;
+  }
+
+  /* Classic 3-Column Header Grid */
+  .summary-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(0, 3fr);
+    gap: 8px;
+  }
+  @media (max-width: 1024px) {
+    .summary-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .summary-grid > .hp-box:first-child {
+      grid-column: 1 / -1;
+    }
+  }
+  @media (max-width: 640px) {
+    .summary-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .hp-box {
+    background: var(--hp-panel);
+    border: 1px solid var(--hp-border);
+    padding: 6px 8px;
+    min-width: 0;
+  }
+  .hp-box-title {
+    font-weight: 700;
+    border-bottom: 1px solid var(--hp-grid);
+    padding-bottom: 3px;
+    margin-bottom: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .kv-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 14px;
+  }
+  @media (max-width: 520px) {
+    .kv-grid { grid-template-columns: 1fr; }
+  }
+  .kv-span2 { grid-column: 1 / -1; }
+  .legend-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 8px;
+  }
+  .opt-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .opt-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .opt-check input { margin: 0; }
+
+  /* Section Title Bar */
+  .hp-section-bar {
+    background: var(--hp-section-bg);
+    color: var(--hp-section-fg);
+    border: 1px solid var(--hp-border);
+    border-bottom: none;
+    padding: 4px 8px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-weight: 700;
+  }
+  .hp-section-sub {
+    font-weight: 400;
+    opacity: 0.92;
+  }
+  .section-title-tabs {
+    display: inline-flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
   }
-  .btn-sm {
+  .section-tabs {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 10px;
-    margin: 0;
-    border-radius: 6px;
-    font-size: 12.5px;
-    font-weight: 500;
-    line-height: 1;
-    border: 1px solid var(--hc-border);
-    background: var(--hc-surface);
-    color: var(--hc-text);
-    text-decoration: none;
-    cursor: pointer;
-    transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
-    width: auto;
+    gap: 5px;
+    flex-wrap: wrap;
   }
-  .btn-sm:hover:not(:disabled) {
-    background: var(--hc-surface-hover);
-    border-color: var(--pico-form-element-active-border-color);
-  }
-  .btn-sm:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-  .btn-sm.primary {
-    background: var(--pico-primary);
-    border-color: var(--pico-primary);
-    color: var(--pico-primary-inverse);
-  }
-  .btn-sm.primary:hover:not(:disabled) {
-    background: var(--pico-primary-hover);
-    border-color: var(--pico-primary-hover);
-  }
-  .btn-sm.icon-only {
-    width: 30px;
-    padding: 0;
-  }
-  .btn-ghost-danger {
-    display: inline-flex;
-    align-items: center;
-    height: 24px;
-    padding: 0 8px;
-    margin: 0;
-    border-radius: 5px;
+  .tab-btn {
+    padding: 2px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+    font-family: inherit;
     font-size: 12px;
-    font-weight: 500;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--hc-muted);
+    font-weight: 600;
     cursor: pointer;
-    transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
-    width: auto;
   }
-  .btn-ghost-danger:hover {
-    color: var(--hc-err);
-    background: color-mix(in srgb, var(--hc-err) 10%, transparent);
-    border-color: color-mix(in srgb, var(--hc-err) 25%, transparent);
+  .tab-btn:hover {
+    background: rgba(255, 255, 255, 0.22);
   }
-
-  /* Main Container */
-  main.dashboard {
-    max-width: 1320px;
-    margin: 0 auto;
-    padding: 18px 20px 36px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
+  .tab-btn.active {
+    background: var(--hp-tab-active-bg);
+    color: var(--hp-tab-active-fg);
+    border-color: var(--hp-bar-input-border);
   }
-
-  /* Surfaces (override Pico heavy article spacing) */
-  .panel {
-    margin: 0;
-    padding: 16px 18px;
-    background: var(--hc-surface);
-    border: 1px solid var(--hc-border);
-    border-radius: 10px;
-    box-shadow: var(--pico-card-box-shadow);
-  }
-  .panel.flush {
-    padding: 0;
-    overflow: hidden;
-  }
-
-  /* KPI Grid */
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px;
-  }
-  @media (max-width: 900px) {
-    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-  @media (max-width: 520px) {
-    .kpi-grid { grid-template-columns: 1fr; }
-  }
-  .kpi-card {
-    margin: 0;
-    padding: 14px 16px;
-    background: var(--hc-surface);
-    border: 1px solid var(--hc-border);
-    border-radius: 10px;
-    box-shadow: var(--pico-card-box-shadow);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-  }
-  .kpi-label {
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--hc-muted);
-    letter-spacing: 0.01em;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .kpi-val {
-    font-size: 24px;
-    font-weight: 650;
-    letter-spacing: -0.025em;
-    line-height: 1.2;
-    font-variant-numeric: tabular-nums;
-    color: var(--hc-text);
-  }
-  .kpi-sub {
-    font-size: 12px;
-    color: var(--hc-muted);
-    font-family: var(--pico-font-family-monospace);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  /* Section Headers */
-  .panel-head {
+  .bar-controls {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--hc-border-subtle);
-  }
-  .panel-head.plain {
-    padding: 0 0 10px 0;
-    border-bottom: none;
-  }
-  .panel-title {
-    margin: 0;
-    font-size: 13.5px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    color: var(--hc-text);
-  }
-  .panel-meta {
-    font-size: 12px;
-    color: var(--hc-muted);
-    font-family: var(--pico-font-family-monospace);
-    max-width: 460px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  /* Chart */
-  .chart-legend {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    font-size: 12px;
-    color: var(--hc-muted);
-    font-variant-numeric: tabular-nums;
-  }
-  .legend-item {
-    display: inline-flex;
-    align-items: center;
     gap: 6px;
   }
-  .legend-swatch {
-    width: 10px;
-    height: 3px;
-    border-radius: 2px;
-    display: inline-block;
+  .bar-controls .hp-input,
+  .bar-controls .hp-select {
+    background: var(--hp-bar-input-bg);
+    color: var(--hp-bar-input-fg);
+    border-color: var(--hp-bar-input-border);
+  }
+
+  /* Compact 60s Throughput Chart */
+  .chart-box {
+    background: var(--hp-panel);
+    border: 1px solid var(--hp-border);
+    border-top: none;
+    padding: 4px 6px;
   }
   .chart-wrap {
-    width: 100%;
-    height: 168px;
     position: relative;
+    width: 100%;
+    height: 96px;
   }
   .chart-wrap canvas {
     width: 100%;
@@ -429,460 +446,599 @@
     position: absolute;
     pointer-events: none;
     display: none;
-    padding: 6px 9px;
-    border-radius: 6px;
-    background: var(--hc-surface);
-    border: 1px solid var(--hc-border);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.14);
-    font-size: 11.5px;
-    font-family: var(--pico-font-family-monospace);
-    color: var(--hc-text);
+    padding: 3px 7px;
+    background: var(--hp-panel);
+    color: var(--hp-text);
+    border: 1px solid var(--hp-border);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+    font-family: var(--hp-font-mono);
+    font-size: 11px;
     white-space: nowrap;
     z-index: 5;
   }
 
-  /* Segmented Tabs */
-  .tabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 3px;
-    background: var(--hc-surface-subtle);
-    border-radius: 7px;
-    border: 1px solid var(--hc-border-subtle);
-  }
-  .tab-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 10px;
-    margin: 0;
-    border: none;
-    border-radius: 5px;
-    background: transparent;
-    color: var(--hc-muted);
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease;
-    width: auto;
-  }
-  .tab-btn:hover {
-    color: var(--hc-text);
-  }
-  .tab-btn.active {
-    background: var(--hc-surface);
-    color: var(--hc-text);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
-  }
-  .tab-count {
-    font-family: var(--pico-font-family-monospace);
-    font-size: 11px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--hc-surface-subtle);
-    color: var(--hc-muted);
-  }
-  .tab-btn.active .tab-count {
-    background: var(--hc-surface-subtle);
-    color: var(--hc-text);
-  }
-
-  /* Compact Search Input */
-  input.filter-input {
-    height: 30px;
-    min-width: 240px;
-    max-width: 320px;
-    margin: 0;
-    padding: 0 10px;
-    font-size: 12.5px;
-    border-radius: 6px;
-    background: var(--pico-form-element-background-color);
-    border: 1px solid var(--hc-border);
-    color: var(--hc-text);
-  }
-  input.filter-input:focus {
-    box-shadow: 0 0 0 2px var(--pico-primary-focus);
-  }
-
-  /* Minimalist Tables */
-  .table-scroll {
+  /* HAProxy Dense Multi-Header Tables */
+  .table-wrap {
     overflow-x: auto;
+    max-height: 440px;
     overflow-y: auto;
-    max-height: 360px;
+    border: 1px solid var(--hp-border);
+    background: var(--hp-panel);
   }
-  .table-scroll.compact {
-    max-height: 260px;
+  .table-wrap.no-max {
+    max-height: none;
+    overflow-y: visible;
   }
-  table.data-table {
+  table.hp-tbl {
     width: 100%;
-    margin: 0;
     border-collapse: collapse;
-    font-size: 12.5px;
+    font-size: 12px;
+    background: var(--hp-panel);
   }
-  table.data-table thead th {
+  .table-wrap:not(.no-max) table.hp-tbl thead {
     position: sticky;
     top: 0;
     z-index: 2;
-    background: var(--hc-surface);
-    color: var(--hc-muted);
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    padding: 9px 14px;
-    border-bottom: 1px solid var(--hc-border);
-    white-space: nowrap;
   }
-  table.data-table tbody td {
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--hc-border-subtle);
-    color: var(--hc-text);
-    background: transparent;
+  table.hp-tbl th,
+  table.hp-tbl td {
+    border: 1px solid var(--hp-grid);
+    padding: 3px 6px;
     white-space: nowrap;
     vertical-align: middle;
   }
-  table.data-table tbody tr:last-child td {
-    border-bottom: none;
-  }
-  table.data-table tbody tr:hover td {
-    background: var(--hc-surface-hover);
-  }
-  td.mono, span.mono {
-    font-family: var(--pico-font-family-monospace);
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
-  }
-  td.num, th.num { text-align: right; }
-  td.muted, span.muted { color: var(--hc-muted); }
+  table.hp-tbl tr > th:first-child,
+  table.hp-tbl tr > td:first-child { border-left: none; }
+  table.hp-tbl tr > th:last-child,
+  table.hp-tbl tr > td:last-child { border-right: none; }
+  table.hp-tbl thead tr:first-child th { border-top: none; }
+  table.hp-tbl tbody tr:last-child td { border-bottom: none; }
 
-  /* Subtle Inline Tags & Status Indicators */
-  .code-tag {
-    display: inline-block;
-    padding: 1px 6px;
-    border-radius: 4px;
-    font-family: var(--pico-font-family-monospace);
-    font-size: 11px;
-    font-weight: 500;
-    background: var(--hc-surface-subtle);
-    color: var(--hc-text);
-    border: 1px solid var(--hc-border-subtle);
+  table.hp-tbl thead tr.grp-row th {
+    background: var(--hp-thead-bg);
+    color: var(--hp-thead-fg);
+    font-weight: 700;
+    text-align: center;
+    padding: 3px 6px;
   }
-  .code-tag.subtle {
-    color: var(--hc-muted);
-    font-size: 10.5px;
-    margin-left: 5px;
+  table.hp-tbl thead tr.sub-row th {
+    background: var(--hp-thead-sub-bg);
+    color: var(--hp-thead-fg);
+    font-weight: 600;
+    text-align: center;
+    padding: 2px 6px;
   }
-  .status-inline {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    font-weight: 500;
+  table.hp-tbl thead th[title] {
+    cursor: help;
   }
-  .status-inline.ok { color: var(--hc-text); }
-  .status-inline.warn { color: var(--hc-warn); }
-  .status-inline.err { color: var(--hc-err); }
-  .empty-row {
+  table.hp-tbl th.left,
+  table.hp-tbl td.left { text-align: left; }
+  table.hp-tbl td.num,
+  table.hp-tbl th.num { text-align: right; }
+  table.hp-tbl td.ctr,
+  table.hp-tbl th.ctr { text-align: center; }
+
+  /* Row Semantic Coloring */
+  tr.row-frontend td { background: var(--hp-frontend-bg); }
+  tr.row-up td { background: var(--hp-up-bg); }
+  tr.row-up-alt td { background: var(--hp-up-alt-bg); }
+  tr.row-warn td { background: var(--hp-warn-bg); }
+  tr.row-down td { background: var(--hp-down-bg); }
+  tr.row-idle td { background: var(--hp-idle-bg); }
+  tr.row-plain td { background: var(--hp-panel); }
+  tr.row-backend td {
+    background: var(--hp-backend-bg);
+    font-weight: 700;
+    border-top: 2px solid var(--hp-border);
+  }
+  table.hp-tbl tbody tr.hoverable:hover td {
+    background: var(--hp-row-hover) !important;
+  }
+  .empty-cell {
     text-align: center !important;
-    color: var(--hc-muted) !important;
-    padding: 28px 14px !important;
+    color: var(--hp-muted) !important;
+    padding: 16px 8px !important;
+  }
+  .req-id-sub {
+    display: block;
+    font-size: 10.5px;
+    color: var(--hp-muted);
   }
 
-  /* Native Pico Dialog polish */
-  dialog article {
-    max-width: 420px;
-    width: calc(100% - 32px);
-    padding: 20px;
-    background: var(--hc-surface);
-    border: 1px solid var(--hc-border);
-    border-radius: 10px;
+  /* Native Auth Dialog */
+  dialog.hp-dialog {
+    padding: 0;
+    border: 1px solid var(--hp-border);
+    background: var(--hp-panel);
+    color: var(--hp-text);
+    width: min(420px, calc(100vw - 24px));
+    border-radius: 2px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
   }
-  dialog article header {
-    padding: 0 0 10px 0;
-    margin: 0 0 12px 0;
-    background: transparent;
-    border-bottom: 1px solid var(--hc-border-subtle);
+  dialog.hp-dialog::backdrop {
+    background: var(--hp-backdrop);
+  }
+  .dlg-head {
+    background: var(--hp-section-bg);
+    color: var(--hp-section-fg);
+    padding: 6px 10px;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    font-weight: 700;
   }
-  dialog article header h3 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-  }
-  dialog article footer {
-    padding: 12px 0 0 0;
-    margin: 12px 0 0 0;
+  .dlg-close {
     background: transparent;
-    border-top: 1px solid var(--hc-border-subtle);
+    border: none;
+    color: var(--hp-section-fg);
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 4px;
+  }
+  .dlg-body {
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .dlg-body input {
+    width: 100%;
+    padding: 5px 8px;
+  }
+  .dlg-foot {
+    padding: 8px 12px;
+    border-top: 1px solid var(--hp-grid);
     display: flex;
     justify-content: flex-end;
-    gap: 8px;
+    gap: 6px;
+    background: var(--hp-thead-sub-bg);
   }
 
-  /* Toast */
+  /* Toast Notification */
   .toast {
     position: fixed;
-    bottom: 18px;
-    right: 18px;
+    bottom: 14px;
+    right: 14px;
     display: none;
     align-items: center;
-    gap: 8px;
-    padding: 9px 14px;
-    border-radius: 8px;
-    background: var(--hc-surface);
-    border: 1px solid var(--hc-border);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
-    font-size: 12.5px;
-    color: var(--hc-text);
+    gap: 7px;
+    padding: 6px 11px;
+    background: var(--hp-panel);
+    color: var(--hp-text);
+    border: 1px solid var(--hp-border);
+    border-left: 4px solid var(--hp-ok-dot);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
     z-index: 100;
-    max-width: 420px;
+    max-width: 440px;
   }
   .toast.show { display: inline-flex; }
-  .hidden { display: none !important; }
+  .toast.err { border-left-color: var(--hp-err-dot); }
 </style>
 </head>
 <body>
 
-<header class="topbar">
-  <div class="topbar-inner">
-    <div class="brand-group">
-      <span class="brand-mark" aria-hidden="true">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M5 12h14"/><path d="m13 5 7 7-7 7"/>
-        </svg>
+<div class="page">
+  <!-- Title Bar -->
+  <header class="topbar">
+    <div class="title-group">
+      <h1>Statistics Report for <span class="mono">http-connect</span></h1>
+      <span id="role-badge" class="hp-tag mono bold">loading</span>
+      <span id="stream-chip" class="live-chip mono" title="Live event stream status">
+        <span id="stream-dot" class="dot warn"></span>
+        <span id="stream-text">CONNECTING</span>
       </span>
-      <h1 class="brand-title">http-connect</h1>
-      <span id="role-badge" class="code-tag">loading</span>
-      <span class="sep">/</span>
-      <span id="stream-chip" class="meta-chip" title="Live event stream status">
-        <span id="stream-dot" class="status-dot warn"></span>
-        <span id="stream-text">connecting</span>
-      </span>
-      <span class="sep">/</span>
-      <span id="uptime-badge" class="meta-chip mono">up --</span>
     </div>
 
     <div class="toolbar">
-      <span id="reload-chip" class="meta-chip hidden">
-        <span id="reload-dot" class="status-dot"></span>
-        <span id="reload-text" class="mono"></span>
-      </span>
-      <button id="reload-btn" class="btn-sm primary hidden" onclick="triggerReload()">Reload</button>
-      <a class="btn-sm" href="/metrics" target="_blank" rel="noopener">/metrics</a>
-      <button id="auth-btn" class="btn-sm" onclick="openAuthDialog()" title="Configure Bearer Auth Token">Auth</button>
-      <button id="theme-btn" class="btn-sm icon-only" onclick="cycleTheme()" aria-label="Toggle color theme" title="Theme: System"></button>
+      <button id="pause-btn" class="hp-btn" type="button" onclick="togglePause()">Pause</button>
+      <button class="hp-btn" type="button" onclick="manualRefresh()">Refresh now</button>
+      <button id="reload-btn" class="hp-btn primary hidden" type="button" onclick="triggerReload()">Reload Upstreams</button>
+      <button class="hp-btn" type="button" onclick="exportCsv()" title="Export Frontends &amp; Upstreams snapshot as CSV">Export CSV</button>
+      <a class="hp-btn" href="/metrics" target="_blank" rel="noopener">/metrics</a>
+      <button id="auth-btn" class="hp-btn" type="button" onclick="openAuthDialog()" title="Configure Bearer Auth Token">Auth</button>
+      <button id="theme-btn" class="hp-btn" type="button" onclick="cycleTheme()" title="Switch color palette">Theme: Classic</button>
     </div>
-  </div>
-</header>
+  </header>
 
-<main class="dashboard">
-  <section class="kpi-grid" aria-label="Key metrics">
-    <article class="kpi-card">
-      <div class="kpi-label">Active Connections</div>
-      <div class="kpi-val" id="kpi-active">0</div>
-      <div class="kpi-sub" id="kpi-listeners" title="">listeners: --</div>
-    </article>
-    <article class="kpi-card">
-      <div class="kpi-label">Total Connections</div>
-      <div class="kpi-val" id="kpi-total">0</div>
-      <div class="kpi-sub" id="kpi-audit-dropped">audit dropped: 0</div>
-    </article>
-    <article class="kpi-card">
-      <div class="kpi-label">Upload (TX)</div>
-      <div class="kpi-val" id="kpi-tx-rate">0 B/s</div>
-      <div class="kpi-sub" id="kpi-tx-total">total: 0 B</div>
-    </article>
-    <article class="kpi-card">
-      <div class="kpi-label">Download (RX)</div>
-      <div class="kpi-val" id="kpi-rx-rate">0 B/s</div>
-      <div class="kpi-sub" id="kpi-rx-total">total: 0 B</div>
-    </article>
-  </section>
-
-  <section class="panel" aria-label="Live throughput">
-    <div class="panel-head plain">
-      <h2 class="panel-title">Throughput <span class="muted" style="font-weight:400;">(last 60s)</span></h2>
-      <div class="chart-legend">
-        <span class="legend-item"><span class="legend-swatch" style="background:var(--hc-tx)"></span>TX</span>
-        <span class="legend-item"><span class="legend-swatch" style="background:var(--hc-rx)"></span>RX</span>
-        <span id="chart-peak" class="mono muted">peak: --</span>
+  <!-- Classic HAProxy 3-Column Header Block -->
+  <section class="summary-grid" aria-label="Process information, legend, and display options">
+    <!-- Column 1: General Process Information -->
+    <div class="hp-box">
+      <div class="hp-box-title">
+        <span>General process information</span>
+        <span id="hdr-version" class="mono muted" style="font-weight:400;">--</span>
+      </div>
+      <div class="kv-grid mono">
+        <div><span class="muted">role =</span> <strong id="info-role">--</strong></div>
+        <div><span class="muted">uptime =</span> <strong id="info-uptime">--</strong></div>
+        <div>
+          <span class="muted">conns cur =</span>
+          <strong id="info-cur">0</strong>
+          <span class="muted">(max=<span id="info-max">0</span>)</span>
+        </div>
+        <div><span class="muted">conns tot =</span> <strong id="info-total">0</strong></div>
+        <div class="truncate">
+          <span class="muted">TX rate =</span>
+          <strong class="tx-fg" id="info-tx-rate">0 B/s</strong>
+          <span class="muted">(<span id="info-tx-total">0 B</span>)</span>
+        </div>
+        <div class="truncate">
+          <span class="muted">RX rate =</span>
+          <strong class="rx-fg" id="info-rx-rate">0 B/s</strong>
+          <span class="muted">(<span id="info-rx-total">0 B</span>)</span>
+        </div>
+        <div id="info-reload-row" class="kv-span2 truncate hidden">
+          <span class="muted">reload =</span>
+          <span id="info-reload">--</span>
+        </div>
+        <div class="kv-span2 truncate">
+          <span class="muted">audit =</span>
+          <span id="info-audit">dropped=0; write_err=0; rot_err=0</span>
+        </div>
       </div>
     </div>
-    <div class="chart-wrap">
-      <canvas id="rate-chart"></canvas>
-      <div id="chart-tooltip" class="chart-tooltip"></div>
+
+    <!-- Column 2: Status Legend -->
+    <div class="hp-box">
+      <div class="hp-box-title"><span>Status legend</span></div>
+      <div class="legend-grid">
+        <div><span class="hp-swatch" style="background:var(--hp-up-bg)"></span>Active UP (healthy)</div>
+        <div><span class="hp-swatch" style="background:var(--hp-frontend-bg)"></span>Frontend / Listener</div>
+        <div><span class="hp-swatch" style="background:var(--hp-warn-bg)"></span>Circuit-Open / Warn</div>
+        <div><span class="hp-swatch" style="background:var(--hp-backend-bg)"></span>Backend Summary</div>
+        <div><span class="hp-swatch" style="background:var(--hp-down-bg)"></span>DOWN (HC failed)</div>
+        <div><span class="hp-swatch" style="background:var(--hp-idle-bg)"></span>Idle / Terminated</div>
+      </div>
+    </div>
+
+    <!-- Column 3: Display Options -->
+    <div class="hp-box">
+      <div class="hp-box-title"><span>Display options</span></div>
+      <div class="opt-stack">
+        <label id="opt-hide-down-wrap" class="opt-check hidden">
+          <input type="checkbox" id="opt-hide-down" onchange="renderAllTables()" />
+          <span>Hide DOWN upstreams</span>
+        </label>
+        <label class="opt-check">
+          <input type="checkbox" id="opt-show-chart" checked onchange="toggleChartPref()" />
+          <span>Show 60s throughput graph</span>
+        </label>
+        <input
+          id="scope-filter"
+          class="hp-input"
+          type="search"
+          placeholder="Scope filter (listener, upstream, target)..."
+          oninput="renderAllTables()"
+        />
+      </div>
     </div>
   </section>
 
-  <section class="panel flush hidden" id="upstreams-section" aria-label="Upstreams">
-    <div class="panel-head">
-      <h2 class="panel-title">Upstreams</h2>
-      <span class="panel-meta" id="upstreams-source" title=""></span>
+  <!-- Collapsible 60s Throughput Strip -->
+  <section id="chart-section" aria-label="Live throughput">
+    <div class="hp-section-bar">
+      <span>THROUGHPUT (LAST 60s)</span>
+      <span class="hp-section-sub mono">
+        <span class="hp-bar-swatch" style="background:var(--hp-tx-bar);"></span>TX <strong id="chart-tx">0 B/s</strong>
+        &nbsp;|&nbsp;
+        <span class="hp-bar-swatch" style="background:var(--hp-rx-bar);"></span>RX <strong id="chart-rx">0 B/s</strong>
+        &nbsp;|&nbsp;
+        <span id="chart-peak">peak: 0 B/s</span>
+      </span>
     </div>
-    <div class="table-scroll compact">
-      <table class="data-table">
+    <div class="chart-box">
+      <div class="chart-wrap">
+        <canvas id="rate-chart"></canvas>
+        <div id="chart-tooltip" class="chart-tooltip"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 1: FRONTENDS / LISTENERS -->
+  <section aria-label="Frontends and listeners">
+    <div class="hp-section-bar">
+      <span>FRONTENDS / LISTENERS</span>
+      <span id="frontends-summary" class="hp-section-sub mono">0 listeners OPEN</span>
+    </div>
+    <div class="table-wrap no-max">
+      <table class="hp-tbl">
         <thead>
-          <tr>
-            <th>Name</th>
-            <th>Address</th>
-            <th>Proto</th>
-            <th>Health</th>
-            <th class="num">Weight</th>
-            <th class="num">Active</th>
-            <th class="num">Pool (Conn / Stream)</th>
-            <th class="num">OK / Err</th>
-            <th class="num">Avg Handshake</th>
+          <tr class="grp-row">
+            <th rowspan="2" class="left">Listener</th>
+            <th rowspan="2">Mode / Proto</th>
+            <th rowspan="2" class="left">Bind Address</th>
+            <th colspan="2">Sessions</th>
+            <th colspan="2">Active Bytes</th>
+            <th rowspan="2">Status</th>
+          </tr>
+          <tr class="sub-row">
+            <th title="Current active sessions on this listener">Cur</th>
+            <th title="Share of total active sessions">Share</th>
+            <th title="Sum of TX bytes across current active sessions">TX</th>
+            <th title="Sum of RX bytes across current active sessions">RX</th>
+          </tr>
+        </thead>
+        <tbody id="frontends-tbody">
+          <tr><td colspan="8" class="empty-cell">No listeners reported</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 2: BACKEND / UPSTREAMS (hc-client only) -->
+  <section id="upstreams-section" class="hidden" aria-label="Upstreams backend">
+    <div class="hp-section-bar">
+      <span>
+        BACKEND: upstreams
+        <span id="backend-strategy" class="hp-section-sub mono"></span>
+      </span>
+      <span id="upstreams-source" class="hp-section-sub mono truncate" style="max-width:520px;" title=""></span>
+    </div>
+    <div class="table-wrap no-max">
+      <table class="hp-tbl">
+        <thead>
+          <tr class="grp-row">
+            <th rowspan="2" class="left">Server (Upstream)</th>
+            <th rowspan="2" class="left">Address</th>
+            <th rowspan="2">Proto</th>
+            <th colspan="3">Sessions</th>
+            <th colspan="2">Pool (H2/H3)</th>
+            <th colspan="3">Requests</th>
+            <th colspan="3">Health Check</th>
+            <th colspan="2">Server</th>
+          </tr>
+          <tr class="sub-row">
+            <th title="Current active tunnels via this upstream">Cur</th>
+            <th title="Peak concurrent tunnels observed since load (Backend row shows true backend concurrent peak)">Max</th>
+            <th title="Average CONNECT handshake latency (EMA ms)">Avg ms</th>
+            <th title="Active multiplexed underlying H2/H3 connections">Conn</th>
+            <th title="Active multiplexed H2/H3 streams">Strm</th>
+            <th title="Total successful CONNECT handshakes">OK</th>
+            <th title="Total failed CONNECT attempts">Err</th>
+            <th title="Failure ratio = Err / (OK + Err)">Err%</th>
+            <th title="Configured active health check probe mode">Mode</th>
+            <th title="Last active health probe outcome and RTT">LastChk</th>
+            <th title="Current consecutive failure count (max of active check and passive breaker)">Fail</th>
+            <th title="Effective health state and duration in current state">Status</th>
+            <th title="Configured load-balancer weight (Backend row sums healthy server weights)">Wght</th>
           </tr>
         </thead>
         <tbody id="upstreams-tbody">
-          <tr><td colspan="9" class="empty-row">No upstreams configured</td></tr>
+          <tr><td colspan="16" class="empty-cell">No upstreams configured</td></tr>
         </tbody>
       </table>
     </div>
   </section>
 
-  <section class="panel flush" aria-label="Connections and audit activity">
-    <div class="panel-head">
-      <div class="tabs" role="tablist">
-        <button id="tab-conns" class="tab-btn active" role="tab" aria-selected="true" onclick="switchTab('conns')">
-          Active Connections <span id="tab-conns-count" class="tab-count">0</span>
-        </button>
-        <button id="tab-audit" class="tab-btn" role="tab" aria-selected="false" onclick="switchTab('audit')">
-          Audit Events <span id="tab-audit-count" class="tab-count">0</span>
-        </button>
+  <!-- SECTION 3: ACTIVITY (ACTIVE SESSIONS & AUDIT EVENTS) -->
+  <section aria-label="Active sessions and audit activity">
+    <div class="hp-section-bar">
+      <div class="section-title-tabs">
+        <span>ACTIVITY</span>
+        <div class="section-tabs" role="tablist" aria-label="Activity views">
+          <button id="tab-conns" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="pane-conns" onclick="switchTab('conns')">
+            Active Sessions (<span id="tab-conns-count">0</span>)
+          </button>
+          <button id="tab-audit" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="pane-audit" onclick="switchTab('audit')">
+            Audit Events (<span id="tab-audit-count">0</span>)
+          </button>
+        </div>
       </div>
-      <select id="audit-kind" aria-label="Audit event type" class="filter-input hidden" onchange="changeAuditKind()">
-        <option value="">All events</option>
-        <option value="dns_query">DNS queries</option>
-        <option value="http_request">HTTP requests</option>
-        <option value="connection_closed">Closed connections</option>
-        <option value="connect_failed">Failed connections</option>
-      </select>
-      <input
-        class="filter-input"
-        id="activity-filter"
-        type="search"
-        placeholder="Filter client, target, SNI, upstream..."
-        oninput="renderActiveTab()"
-      />
+      <div class="bar-controls">
+        <select id="audit-kind" class="hp-select hidden" aria-label="Audit event type" onchange="changeAuditKind()">
+          <option value="">All events</option>
+          <option value="dns_query">dns_query</option>
+          <option value="http_request">http_request</option>
+          <option value="connection_closed">connection_closed</option>
+          <option value="connection_terminated">connection_terminated</option>
+          <option value="connect_failed">connect_failed</option>
+          <option value="connect_rejected">connect_rejected</option>
+          <option value="upstream_unhealthy">upstream_unhealthy</option>
+          <option value="upstream_healthy">upstream_healthy</option>
+          <option value="upstreams_reloaded">upstreams_reloaded</option>
+          <option value="upstreams_reload_failed">upstreams_reload_failed</option>
+        </select>
+        <input
+          id="activity-filter"
+          class="hp-input"
+          style="min-width:220px;"
+          type="search"
+          placeholder="Filter client, target, SNI, upstream..."
+          oninput="renderActiveTab()"
+        />
+      </div>
     </div>
 
-    <div id="pane-conns" class="table-scroll" role="tabpanel">
-      <table class="data-table">
+    <div id="pane-conns" class="table-wrap" role="tabpanel" aria-labelledby="tab-conns">
+      <table class="hp-tbl">
         <thead>
-          <tr>
-            <th>ID</th>
-            <th>Inbound</th>
-            <th>Client</th>
-            <th>Target</th>
-            <th>Upstream / User</th>
-            <th>Proto</th>
-            <th class="num">Duration</th>
-            <th class="num">TX / RX</th>
-            <th class="num">Action</th>
+          <tr class="grp-row">
+            <th rowspan="2">ID</th>
+            <th rowspan="2" class="left">Inbound</th>
+            <th rowspan="2" class="left">Client</th>
+            <th rowspan="2" class="left">Target</th>
+            <th rowspan="2" class="left" id="col-peer-header">Upstream / User</th>
+            <th rowspan="2">Proto</th>
+            <th rowspan="2">Duration</th>
+            <th colspan="2">Bytes</th>
+            <th rowspan="2">Admin</th>
+          </tr>
+          <tr class="sub-row">
+            <th>TX</th>
+            <th>RX</th>
           </tr>
         </thead>
         <tbody id="conns-tbody">
-          <tr><td colspan="9" class="empty-row">No active connections</td></tr>
+          <tr><td colspan="10" class="empty-cell">No active sessions</td></tr>
         </tbody>
       </table>
     </div>
 
-    <div id="pane-audit" class="table-scroll hidden" role="tabpanel">
-      <table class="data-table">
+    <div id="pane-audit" class="table-wrap hidden" role="tabpanel" aria-labelledby="tab-audit">
+      <table class="hp-tbl">
         <thead>
-          <tr>
-            <th>Time (UTC)</th>
-            <th>Event</th>
-            <th>Client</th>
-            <th>Target</th>
-            <th>Upstream / User</th>
-            <th>Proto</th>
-            <th>Status</th>
-            <th class="num">Duration</th>
-            <th class="num">TX / RX</th>
+          <tr class="grp-row">
+            <th rowspan="2" class="left">Time (UTC)</th>
+            <th rowspan="2" class="left">Event</th>
+            <th rowspan="2" class="left">Client</th>
+            <th rowspan="2" class="left">Target / Query</th>
+            <th rowspan="2" class="left">Upstream / User</th>
+            <th rowspan="2">Proto</th>
+            <th rowspan="2">Status</th>
+            <th rowspan="2">Dur</th>
+            <th colspan="2">Bytes</th>
+          </tr>
+          <tr class="sub-row">
+            <th>TX</th>
+            <th>RX</th>
           </tr>
         </thead>
         <tbody id="audit-tbody">
-          <tr><td colspan="9" class="empty-row">No audit events recorded yet</td></tr>
+          <tr><td colspan="10" class="empty-cell">No audit events recorded yet</td></tr>
         </tbody>
       </table>
     </div>
   </section>
-</main>
+</div>
 
-<dialog id="auth-dialog">
-  <article>
-    <header>
-      <h3>Admin Bearer Token</h3>
-      <button type="button" class="btn-sm icon-only" onclick="closeAuthDialog()" aria-label="Close">×</button>
-    </header>
-    <label for="auth-token-input" style="font-size:12.5px; color:var(--hc-muted);">
-      Optional <code>Authorization: Bearer</code> token for protected <code>/api/*</code> endpoints. Leave blank to clear.
+<!-- Auth Dialog -->
+<dialog id="auth-dialog" class="hp-dialog">
+  <div class="dlg-head">
+    <span>Admin Bearer Token</span>
+    <button type="button" class="dlg-close" onclick="closeAuthDialog()" aria-label="Close">&times;</button>
+  </div>
+  <div class="dlg-body">
+    <label for="auth-token-input" class="muted">
+      Optional <code class="mono">Authorization: Bearer</code> token for protected <code class="mono">/api/*</code> endpoints. Leave blank to clear.
     </label>
     <input
       id="auth-token-input"
+      class="hp-input mono"
       type="password"
       placeholder="Enter admin auth_token..."
       autocomplete="off"
-      style="margin-top:8px; margin-bottom:0;"
     />
-    <footer>
-      <button type="button" class="btn-sm" onclick="clearAuthToken()">Clear</button>
-      <button type="button" class="btn-sm primary" onclick="saveAuthToken()">Save</button>
-    </footer>
-  </article>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" class="hp-btn" onclick="clearAuthToken()">Clear</button>
+    <button type="button" class="hp-btn primary" onclick="saveAuthToken()">Save</button>
+  </div>
 </dialog>
 
-<div id="toast" class="toast" role="status" aria-live="polite">
-  <span id="toast-dot" class="status-dot ok"></span>
+<!-- Toast -->
+<div id="toast" class="toast mono" role="status" aria-live="polite">
+  <span id="toast-dot" class="dot ok"></span>
   <span id="toast-msg"></span>
 </div>
 
 <script>
-let authToken = localStorage.getItem('hc_admin_token') || '';
+/* ---------- Safe Storage Helpers ---------- */
+function storeGet(key) {
+  try { return localStorage.getItem(key); } catch (_) { return null; }
+}
+function storeSet(key, val) {
+  try { localStorage.setItem(key, val); } catch (_) {}
+}
+function storeDel(key) {
+  try { localStorage.removeItem(key); } catch (_) {}
+}
+
+let authToken = storeGet('hc_admin_token') || '';
 let activeTab = 'conns';
+let paused = false;
+let authRequired = false;
+let latestOverview = null;
+let latestUpstreams = [];
 let latestConns = [];
 let latestAudit = [];
 let rateHistory = [];
 let pollTimer = null;
+let refreshInFlight = false;
 let hoverIdx = -1;
+let hoverX = null;
 
-/* ---------- Theme (default: follow system) ---------- */
-const THEME_ICONS = {
-  auto: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
-  light: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
-  dark: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>'
-};
-
+/* ---------- Theme (Default: Classic HAProxy Light) ---------- */
 function currentThemePref() {
-  const v = localStorage.getItem('hc_theme');
-  return (v === 'light' || v === 'dark') ? v : 'auto';
+  const v = storeGet('hc_theme');
+  return (v === 'classic' || v === 'dark' || v === 'auto') ? v : 'classic';
+}
+
+function resolveTheme(pref) {
+  if (pref === 'auto') {
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      ? 'dark'
+      : 'classic';
+  }
+  return pref;
 }
 
 function applyTheme(pref) {
-  if (pref === 'light' || pref === 'dark') {
-    document.documentElement.setAttribute('data-theme', pref);
-    localStorage.setItem('hc_theme', pref);
-  } else {
-    document.documentElement.removeAttribute('data-theme');
-    localStorage.removeItem('hc_theme');
-  }
+  storeSet('hc_theme', pref);
+  document.documentElement.setAttribute('data-theme-pref', pref);
+  document.documentElement.setAttribute('data-theme', resolveTheme(pref));
   const btn = document.getElementById('theme-btn');
-  btn.innerHTML = THEME_ICONS[pref];
-  const labels = { auto: 'Theme: System (click for Light)', light: 'Theme: Light (click for Dark)', dark: 'Theme: Dark (click for System)' };
-  btn.title = labels[pref];
+  const labels = { classic: 'Theme: Classic', dark: 'Theme: Dark', auto: 'Theme: Auto' };
+  const tips = {
+    classic: 'Classic HAProxy Light (click for Dark Ops)',
+    dark: 'Dark Ops (click for System Auto)',
+    auto: 'Follow System (click for Classic HAProxy Light)'
+  };
+  btn.textContent = labels[pref];
+  btn.title = tips[pref];
   requestAnimationFrame(drawChart);
 }
 
 function cycleTheme() {
-  const order = ['auto', 'light', 'dark'];
+  const order = ['classic', 'dark', 'auto'];
   const next = order[(order.indexOf(currentThemePref()) + 1) % order.length];
   applyTheme(next);
+}
+
+/* ---------- Chart Visibility Pref ---------- */
+function initChartPref() {
+  const saved = storeGet('hc_show_chart');
+  const show = saved !== '0';
+  document.getElementById('opt-show-chart').checked = show;
+  document.getElementById('chart-section').classList.toggle('hidden', !show);
+}
+
+function toggleChartPref() {
+  const show = document.getElementById('opt-show-chart').checked;
+  storeSet('hc_show_chart', show ? '1' : '0');
+  document.getElementById('chart-section').classList.toggle('hidden', !show);
+  if (!show) {
+    hoverIdx = -1;
+    hoverX = null;
+    document.getElementById('chart-tooltip').style.display = 'none';
+  } else {
+    requestAnimationFrame(drawChart);
+  }
+}
+
+/* ---------- Stream Lifecycle & Pause / Resume ---------- */
+function stopLiveStream() {
+  if (window._es) {
+    window._es.close();
+    window._es = null;
+  }
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function togglePause() {
+  paused = !paused;
+  document.getElementById('pause-btn').textContent = paused ? 'Resume' : 'Pause';
+  if (paused) {
+    stopLiveStream();
+    setStreamState('warn', 'PAUSED');
+  } else {
+    refreshAll(true).then((ok) => {
+      if (ok && !paused && !authRequired) connectEvents();
+    });
+  }
 }
 
 /* ---------- Auth Dialog ---------- */
@@ -900,12 +1056,15 @@ function closeAuthDialog() {
 
 function saveAuthToken() {
   authToken = document.getElementById('auth-token-input').value.trim();
-  if (authToken) localStorage.setItem('hc_admin_token', authToken);
-  else localStorage.removeItem('hc_admin_token');
+  if (authToken) storeSet('hc_admin_token', authToken);
+  else storeDel('hc_admin_token');
+  authRequired = false;
   closeAuthDialog();
   updateAuthIndicator();
-  refreshAll();
-  connectEvents();
+  stopLiveStream();
+  refreshAll(true).then((ok) => {
+    if (ok && !paused && !authRequired) connectEvents();
+  });
   showToast(authToken ? 'Auth token saved' : 'Auth token cleared', false);
 }
 
@@ -915,8 +1074,7 @@ function clearAuthToken() {
 }
 
 function updateAuthIndicator() {
-  const btn = document.getElementById('auth-btn');
-  btn.textContent = authToken ? 'Auth ✓' : 'Auth';
+  document.getElementById('auth-btn').textContent = authToken ? 'Auth ✓' : 'Auth';
 }
 
 document.getElementById('auth-dialog').addEventListener('click', (e) => {
@@ -949,19 +1107,29 @@ function renderActiveTab() {
   else renderAudit();
 }
 
+function renderAllTables() {
+  renderFrontends();
+  renderUpstreams(latestUpstreams);
+  renderConnections();
+  renderAudit();
+}
+
 /* ---------- Utilities ---------- */
 function authHeaders() {
   return authToken ? { 'Authorization': 'Bearer ' + authToken } : {};
 }
 
 function setStreamState(kind, label) {
-  document.getElementById('stream-dot').className = 'status-dot ' + kind;
-  document.getElementById('stream-text').textContent = label;
+  document.getElementById('stream-dot').className = 'dot ' + kind;
+  const txt = document.getElementById('stream-text');
+  txt.textContent = label;
+  txt.className = kind === 'ok' ? 'ok-fg' : (kind === 'err' ? 'err-fg' : 'warn-fg');
 }
 
 function showToast(msg, isErr) {
   const el = document.getElementById('toast');
-  document.getElementById('toast-dot').className = 'status-dot ' + (isErr ? 'err' : 'ok');
+  el.classList.toggle('err', !!isErr);
+  document.getElementById('toast-dot').className = 'dot ' + (isErr ? 'err' : 'ok');
   document.getElementById('toast-msg').textContent = msg;
   el.classList.add('show');
   clearTimeout(window._toastT);
@@ -969,26 +1137,52 @@ function showToast(msg, isErr) {
 }
 
 function fmtBytes(b) {
+  if (b == null) return '-';
   if (b < 1024) return b + ' B';
   if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KiB';
   if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MiB';
   return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GiB';
 }
 
-function fmtRate(bps) { return fmtBytes(bps) + '/s'; }
+function fmtRate(bps) { return fmtBytes(bps || 0) + '/s'; }
+
+function fmtUptime(secs) {
+  const s = Math.max(0, Math.floor(secs || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return `${d}d ${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m ${String(sec).padStart(2, '0')}s`;
+}
+
+function fmtCompactSecs(secs) {
+  const s = Math.max(0, Math.floor(secs || 0));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + 'm' + String(s % 60).padStart(2, '0') + 's';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + 'h' + String(m % 60).padStart(2, '0') + 'm';
+  const d = Math.floor(h / 24);
+  return d + 'd' + String(h % 24).padStart(2, '0') + 'h';
+}
 
 function fmtDuration(ms) {
-  if (ms < 1000) return ms + ' ms';
+  if (ms == null) return '-';
+  if (ms < 1000) return ms + 'ms';
   const s = Math.floor(ms / 1000);
   if (s < 60) return s + 's';
   const m = Math.floor(s / 60);
-  if (m < 60) return m + 'm ' + (s % 60) + 's';
-  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+  if (m < 60) return m + 'm' + (s % 60) + 's';
+  return Math.floor(m / 60) + 'h' + (m % 60) + 'm';
+}
+
+function fmtInt(n) {
+  return Number(n || 0).toLocaleString();
 }
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({
-    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[c]));
 }
 
@@ -996,216 +1190,620 @@ function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
+function scopeQuery() {
+  return document.getElementById('scope-filter').value.trim().toLowerCase();
+}
+
 async function apiFetch(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
   if (res.status === 401) {
-    setStreamState('err', 'auth required');
-    throw new Error('Unauthorized (set Bearer Auth Token)');
+    authRequired = true;
+    stopLiveStream();
+    setStreamState('err', 'AUTH REQUIRED');
+    const err = new Error('Unauthorized (set Bearer Auth Token)');
+    err.status = 401;
+    throw err;
   }
   return res;
 }
 
+/* Parse listener label "<name> (<mode> @ <addr>)" anchored on trailing parenthesized group
+   so listener names containing parentheses remain intact. */
+function parseListener(raw) {
+  const str = String(raw || '');
+  const m = /^(.*)\s\(([^()@]+)\s@\s([^()]+)\)$/.exec(str);
+  if (m) {
+    return { name: m[1], mode: m[2].trim(), addr: m[3].trim(), raw: str };
+  }
+  return { name: str.trim() || 'listener', mode: '', addr: '', raw: str };
+}
+
 /* ---------- Data Rendering ---------- */
 function applyOverview(ov) {
+  latestOverview = ov;
   document.getElementById('role-badge').textContent = ov.role;
-  document.getElementById('uptime-badge').textContent = 'up ' + fmtDuration(ov.uptime_secs * 1000);
-  document.getElementById('kpi-active').textContent = ov.active_connections;
-  document.getElementById('kpi-total').textContent = ov.total_connections;
-  document.getElementById('kpi-tx-rate').textContent = fmtRate(ov.tx_bps);
-  document.getElementById('kpi-rx-rate').textContent = fmtRate(ov.rx_bps);
-  document.getElementById('kpi-tx-total').textContent = 'total ' + fmtBytes(ov.total_tx);
-  document.getElementById('kpi-rx-total').textContent = 'total ' + fmtBytes(ov.total_rx);
-  document.getElementById('kpi-audit-dropped').textContent = 'audit dropped ' + ov.audit_dropped + ' · write errors ' + (ov.audit_write_errors || 0) + ' · rotation errors ' + (ov.audit_rotation_errors || 0);
+  document.getElementById('info-role').textContent = ov.role;
+  document.getElementById('info-uptime').textContent = fmtUptime(ov.uptime_secs);
+  document.getElementById('info-cur').textContent = fmtInt(ov.active_connections);
+  const maxActive = ov.max_active_connections != null ? ov.max_active_connections : ov.active_connections;
+  document.getElementById('info-max').textContent = fmtInt(maxActive);
+  document.getElementById('info-total').textContent = fmtInt(ov.total_connections);
+  document.getElementById('info-tx-rate').textContent = fmtRate(ov.tx_bps);
+  document.getElementById('info-rx-rate').textContent = fmtRate(ov.rx_bps);
+  document.getElementById('info-tx-total').textContent = fmtBytes(ov.total_tx);
+  document.getElementById('info-rx-total').textContent = fmtBytes(ov.total_rx);
+  document.getElementById('chart-tx').textContent = fmtRate(ov.tx_bps);
+  document.getElementById('chart-rx').textContent = fmtRate(ov.rx_bps);
 
-  const listenersText = (ov.listeners || []).join(', ') || '--';
-  const listenersEl = document.getElementById('kpi-listeners');
-  listenersEl.textContent = listenersText;
-  listenersEl.title = listenersText;
+  const peerHdr = document.getElementById('col-peer-header');
+  if (peerHdr) {
+    peerHdr.textContent = ov.role === 'hc-client' ? 'Upstream' : 'User';
+  }
+
+  const dropped = ov.audit_dropped || 0;
+  const writeErr = ov.audit_write_errors || 0;
+  const rotErr = ov.audit_rotation_errors || 0;
+  const auditEl = document.getElementById('info-audit');
+  auditEl.innerHTML =
+    `dropped=<strong class="${dropped ? 'err-fg' : ''}">${fmtInt(dropped)}</strong>; ` +
+    `write_err=<strong class="${writeErr ? 'err-fg' : ''}">${fmtInt(writeErr)}</strong>; ` +
+    `rot_err=<strong class="${rotErr ? 'err-fg' : ''}">${fmtInt(rotErr)}</strong>`;
+
+  const reloadRow = document.getElementById('info-reload-row');
+  const reloadBtn = document.getElementById('reload-btn');
+  const hdrVer = document.getElementById('hdr-version');
+  const stratEl = document.getElementById('backend-strategy');
+
+  if (ov.routing_strategy) {
+    stratEl.textContent = `[strategy: ${ov.routing_strategy}]`;
+  } else {
+    stratEl.textContent = '';
+  }
 
   if (ov.reload) {
-    const chip = document.getElementById('reload-chip');
-    const dot = document.getElementById('reload-dot');
-    const text = document.getElementById('reload-text');
-    const btn = document.getElementById('reload-btn');
-    chip.classList.remove('hidden');
-    btn.classList.remove('hidden');
-
-    if (ov.reload.reloadable) {
-      dot.className = 'status-dot ' + (ov.reload.last_error ? 'err' : 'ok');
-      text.textContent = ov.reload.last_error
-        ? 'v' + ov.reload.version + ' error'
-        : 'v' + ov.reload.version;
-      const tipParts = [];
-      if (ov.reload.last_error) tipParts.push('error: ' + ov.reload.last_error);
-      if (ov.reload.last_trigger) tipParts.push('trigger: ' + ov.reload.last_trigger);
-      if (ov.reload.last_checked_at) tipParts.push('checked: ' + ov.reload.last_checked_at);
-      if (ov.reload.last_reloaded_at) tipParts.push('reloaded: ' + ov.reload.last_reloaded_at);
-      chip.title = tipParts.join(' | ');
-      btn.disabled = false;
-      btn.title = 'Reload external upstreams file: ' + ov.reload.source;
-    } else {
-      dot.className = 'status-dot warn';
-      text.textContent = 'inline';
-      chip.title = 'Inline upstreams cannot be reloaded';
-      btn.disabled = true;
-      btn.title = 'Configure upstreams_file to enable hot reload';
-    }
+    reloadRow.classList.remove('hidden');
+    reloadBtn.classList.remove('hidden');
+    const infoReload = document.getElementById('info-reload');
     const srcEl = document.getElementById('upstreams-source');
-    srcEl.textContent = ov.reload.source;
-    srcEl.title = ov.reload.source;
+    if (ov.reload.reloadable) {
+      hdrVer.textContent = 'upstreams v' + ov.reload.version;
+      const statusTxt = ov.reload.last_error ? ('ERROR: ' + ov.reload.last_error) : 'OK';
+      infoReload.className = ov.reload.last_error ? 'err-fg' : 'ok-fg';
+      infoReload.textContent =
+        `external (${ov.reload.source}) · v${ov.reload.version}` +
+        (ov.reload.last_trigger ? ` · ${ov.reload.last_trigger}` : '') +
+        ` · ${statusTxt}`;
+      const tips = [];
+      if (ov.reload.last_error) tips.push('error: ' + ov.reload.last_error);
+      if (ov.reload.last_trigger) tips.push('trigger: ' + ov.reload.last_trigger);
+      if (ov.reload.last_checked_at) tips.push('checked: ' + ov.reload.last_checked_at);
+      if (ov.reload.last_reloaded_at) tips.push('reloaded: ' + ov.reload.last_reloaded_at);
+      infoReload.title = tips.join(' | ');
+      reloadBtn.disabled = false;
+      reloadBtn.title = 'Reload external upstreams file: ' + ov.reload.source;
+      srcEl.textContent = `${ov.reload.source} · v${ov.reload.version}`;
+      srcEl.title = ov.reload.source;
+    } else {
+      hdrVer.textContent = 'inline upstreams';
+      infoReload.className = 'warn-fg';
+      infoReload.textContent = ov.reload.source || 'inline (reload disabled)';
+      infoReload.title = 'Configure upstreams_file to enable hot reload';
+      reloadBtn.disabled = true;
+      reloadBtn.title = 'Inline upstreams cannot be reloaded';
+      srcEl.textContent = ov.reload.source || 'inline';
+      srcEl.title = ov.reload.source || 'inline';
+    }
+  } else {
+    reloadRow.classList.add('hidden');
+    reloadBtn.classList.add('hidden');
+    hdrVer.textContent = ov.role === 'hc-server' ? 'server mode' : '--';
   }
 
   if (Array.isArray(ov.rate_history)) {
     rateHistory = ov.rate_history;
     drawChart();
   }
+
+  renderFrontends();
 }
 
-function renderUpstreams(list) {
-  const sec = document.getElementById('upstreams-section');
-  if (!Array.isArray(list) || list.length === 0) {
-    sec.classList.add('hidden');
+function buildFrontendRows() {
+  const rawListeners = (latestOverview && Array.isArray(latestOverview.listeners))
+    ? latestOverview.listeners
+    : [];
+  const parsed = rawListeners.map(parseListener);
+
+  const byInbound = new Map();
+  for (const c of latestConns) {
+    const key = c.inbound || 'unknown';
+    let agg = byInbound.get(key);
+    if (!agg) {
+      agg = { cur: 0, tx: 0, rx: 0, mode: c.mode || '' };
+      byInbound.set(key, agg);
+    }
+    agg.cur += 1;
+    agg.tx += (c.bytes_tx || 0);
+    agg.rx += (c.bytes_rx || 0);
+  }
+
+  const rows = [];
+  const consumed = new Set();
+  for (const l of parsed) {
+    const isDns = l.mode === 'UDP/TCP';
+    let agg = { cur: 0, tx: 0, rx: 0 };
+    if (!isDns && !consumed.has(l.name) && byInbound.has(l.name)) {
+      agg = byInbound.get(l.name);
+      consumed.add(l.name);
+    }
+    rows.push({
+      name: l.name,
+      mode: l.mode,
+      addr: l.addr,
+      cur: agg.cur,
+      tx: agg.tx,
+      rx: agg.rx,
+      status: 'OPEN'
+    });
+  }
+  for (const [name, agg] of byInbound.entries()) {
+    if (!consumed.has(name)) {
+      rows.push({
+        name,
+        mode: agg.mode,
+        addr: '',
+        cur: agg.cur,
+        tx: agg.tx,
+        rx: agg.rx,
+        status: 'OPEN'
+      });
+    }
+  }
+  return rows;
+}
+
+function renderFrontends() {
+  const gq = scopeQuery();
+  const allRows = buildFrontendRows();
+  const rows = allRows.filter(r => !gq || `${r.name} ${r.mode} ${r.addr}`.toLowerCase().includes(gq));
+  const totalActive = latestConns.length;
+
+  document.getElementById('frontends-summary').textContent =
+    `${allRows.length} listener${allRows.length === 1 ? '' : 's'} OPEN`;
+
+  const tbody = document.getElementById('frontends-tbody');
+  if (rows.length === 0) {
+    const msg = allRows.length === 0 ? 'No listeners reported' : 'No matching listeners';
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${msg}</td></tr>`;
     return;
   }
-  sec.classList.remove('hidden');
-  const tbody = document.getElementById('upstreams-tbody');
-  tbody.innerHTML = list.map(u => {
-    const hc = u.health_check;
-    let healthLabel = 'healthy';
-    let dotClass = 'ok';
-    let stClass = 'ok';
-    if (!u.healthy) {
-      dotClass = 'err';
-      stClass = 'err';
-      if (u.health_status === 'unhealthy' && hc) {
-        healthLabel = 'unhealthy (' + hc.mode + ', ' + hc.consecutive_failures + ')';
-      } else {
-        healthLabel = 'circuit-open (' + u.consecutive_failures + ')';
-      }
-    } else if (hc && hc.last_latency_ms != null) {
-      healthLabel = 'healthy · ' + hc.last_latency_ms + ' ms';
-    }
-    const hcTipParts = [];
-    if (hc) {
-      hcTipParts.push('active check: ' + hc.mode);
-      if (hc.last_latency_ms != null) hcTipParts.push('probe: ' + hc.last_latency_ms + ' ms');
-      if (hc.last_checked_at) hcTipParts.push('checked: ' + hc.last_checked_at);
-      if (hc.last_error) hcTipParts.push('error: ' + hc.last_error);
-    }
-    const hcTip = hcTipParts.join(' | ');
+
+  tbody.innerHTML = rows.map(r => {
+    const share = totalActive > 0 ? Math.round((r.cur / totalActive) * 100) + '%' : '0%';
     return `
-      <tr>
-        <td><strong>${esc(u.name)}</strong></td>
-        <td class="mono muted">${esc(u.address)}</td>
-        <td><span class="code-tag">${esc(u.protocol)}</span></td>
-        <td>
-          <span class="status-inline ${stClass}" title="${esc(hcTip)}">
-            <span class="status-dot ${dotClass}"></span>${esc(healthLabel)}
-          </span>
-        </td>
-        <td class="mono num">${u.weight}</td>
-        <td class="mono num">${u.active_connections}</td>
-        <td class="mono num">${u.pool.active_connections} / ${u.pool.active_streams}</td>
-        <td class="mono num">${u.total_ok} / ${u.total_err}</td>
-        <td class="mono num">${u.avg_latency_ms} ms</td>
+      <tr class="row-frontend hoverable">
+        <td class="mono bold left">${esc(r.name)}</td>
+        <td class="ctr">${r.mode ? '<span class="hp-tag mono">' + esc(r.mode) + '</span>' : '<span class="muted">-</span>'}</td>
+        <td class="mono left">${esc(r.addr || '-')}</td>
+        <td class="mono num bold">${fmtInt(r.cur)}</td>
+        <td class="mono num">${share}</td>
+        <td class="mono num">${fmtBytes(r.tx)}</td>
+        <td class="mono num">${fmtBytes(r.rx)}</td>
+        <td class="ctr mono bold ok-fg">${r.status}</td>
       </tr>
     `;
   }).join('');
+}
+
+function upstreamProbeMeta(u) {
+  const hc = u.health_check;
+  const chkMode = hc ? hc.mode : '-';
+  let lastChk = '-';
+  let lastChkCls = '';
+  if (hc && hc.last_checked_at) {
+    if (hc.last_error || hc.consecutive_failures > 0) {
+      lastChk = hc.last_latency_ms != null ? ('FAIL/' + hc.last_latency_ms + 'ms') : 'FAIL';
+      lastChkCls = hc.healthy ? 'warn-fg bold' : 'err-fg bold';
+    } else {
+      lastChk = hc.last_latency_ms != null ? ('OK/' + hc.last_latency_ms + 'ms') : 'OK';
+    }
+  }
+  const activeFails = hc ? (hc.consecutive_failures || 0) : 0;
+  const passiveFails = u.consecutive_failures || 0;
+  const failCount = Math.max(activeFails, passiveFails);
+  return { chkMode, lastChk, lastChkCls, failCount, activeFails, passiveFails };
+}
+
+function renderUpstreams(list) {
+  latestUpstreams = Array.isArray(list) ? list : [];
+  const sec = document.getElementById('upstreams-section');
+  const hideDownWrap = document.getElementById('opt-hide-down-wrap');
+  if (latestUpstreams.length === 0) {
+    sec.classList.add('hidden');
+    if (hideDownWrap) hideDownWrap.classList.add('hidden');
+    return;
+  }
+  sec.classList.remove('hidden');
+  if (hideDownWrap) hideDownWrap.classList.remove('hidden');
+
+  // Compute Backend totals consistently across ALL upstreams, regardless of display filter.
+  let sumCur = 0, sumPoolConn = 0, sumPoolStrm = 0;
+  let sumOk = 0, sumErr = 0, sumHealthyWeight = 0, allUpCount = 0;
+  for (const u of latestUpstreams) {
+    if (u.healthy) {
+      allUpCount += 1;
+      sumHealthyWeight += (u.weight || 0);
+    }
+    sumCur += (u.active_connections || 0);
+    sumPoolConn += (u.pool ? u.pool.active_connections : 0);
+    sumPoolStrm += (u.pool ? u.pool.active_streams : 0);
+    sumOk += (u.total_ok || 0);
+    sumErr += (u.total_err || 0);
+  }
+
+  const hideDown = document.getElementById('opt-hide-down').checked;
+  const gq = scopeQuery();
+  const visible = latestUpstreams.filter(u => {
+    if (hideDown && !u.healthy) return false;
+    if (gq && !`${u.name} ${u.address} ${u.protocol} ${u.health_status}`.toLowerCase().includes(gq)) {
+      return false;
+    }
+    return true;
+  });
+
+  const tbody = document.getElementById('upstreams-tbody');
+  const serverRows = visible.length === 0
+    ? '<tr><td colspan="16" class="empty-cell">No matching upstreams</td></tr>'
+    : visible.map((u, idx) => {
+        const maxAct = u.max_active_connections != null ? u.max_active_connections : u.active_connections;
+        const totalReq = (u.total_ok || 0) + (u.total_err || 0);
+        const errPct = totalReq > 0 ? ((u.total_err / totalReq) * 100).toFixed(2) + '%' : '0.00%';
+
+        let rowCls = idx % 2 === 0 ? 'row-up' : 'row-up-alt';
+        let stLabel = 'UP';
+        let stFg = 'ok-fg';
+        if (!u.healthy) {
+          if (u.health_status === 'circuit_open') {
+            rowCls = 'row-warn';
+            stLabel = 'CIRCUIT_OPEN';
+            stFg = 'warn-fg';
+          } else {
+            rowCls = 'row-down';
+            stLabel = 'DOWN';
+            stFg = 'err-fg';
+          }
+        }
+        const durSuffix = u.status_duration_secs != null ? (' ' + fmtCompactSecs(u.status_duration_secs)) : '';
+        const { chkMode, lastChk, lastChkCls, failCount, activeFails, passiveFails } = upstreamProbeMeta(u);
+
+        const hc = u.health_check;
+        const tipParts = [];
+        if (hc) {
+          tipParts.push('active_check=' + hc.mode);
+          if (hc.last_latency_ms != null) tipParts.push('probe=' + hc.last_latency_ms + 'ms');
+          if (hc.last_checked_at) tipParts.push('checked=' + hc.last_checked_at);
+          if (activeFails > 0) tipParts.push('hc_fails=' + activeFails);
+          if (hc.last_error) tipParts.push('error=' + hc.last_error);
+        } else {
+          tipParts.push('passive circuit-breaker only');
+        }
+        if (passiveFails > 0) tipParts.push('passive_fails=' + passiveFails);
+        const tip = tipParts.join(' | ');
+
+        return `
+          <tr class="${rowCls} hoverable" title="${esc(tip)}">
+            <td class="mono bold left">${esc(u.name)}</td>
+            <td class="mono left">${esc(u.address)}</td>
+            <td class="ctr"><span class="hp-tag mono">${esc(u.protocol)}</span></td>
+            <td class="mono num bold">${fmtInt(u.active_connections)}</td>
+            <td class="mono num">${fmtInt(maxAct)}</td>
+            <td class="mono num">${fmtInt(u.avg_latency_ms)}</td>
+            <td class="mono num">${fmtInt(u.pool ? u.pool.active_connections : 0)}</td>
+            <td class="mono num">${fmtInt(u.pool ? u.pool.active_streams : 0)}</td>
+            <td class="mono num">${fmtInt(u.total_ok)}</td>
+            <td class="mono num">${fmtInt(u.total_err)}</td>
+            <td class="mono num">${errPct}</td>
+            <td class="ctr mono">${esc(chkMode)}</td>
+            <td class="ctr mono ${lastChkCls}">${esc(lastChk)}</td>
+            <td class="mono num">${fmtInt(failCount)}</td>
+            <td class="ctr mono bold ${stFg}">${esc(stLabel + durSuffix)}</td>
+            <td class="mono num">${fmtInt(u.weight)}</td>
+          </tr>
+        `;
+      }).join('');
+
+  const totReqAll = sumOk + sumErr;
+  const totErrPct = totReqAll > 0 ? ((sumErr / totReqAll) * 100).toFixed(2) + '%' : '0.00%';
+  const backendStatus = allUpCount > 0 ? 'UP' : 'DOWN';
+  const backendFg = allUpCount > 0 ? 'ok-fg' : 'err-fg';
+  const backendMax = (latestOverview && latestOverview.backend_max_active_connections != null)
+    ? fmtInt(latestOverview.backend_max_active_connections)
+    : '-';
+  const filterNote = visible.length !== latestUpstreams.length
+    ? ` (showing ${visible.length}/${latestUpstreams.length})`
+    : '';
+
+  const backendRow = `
+    <tr class="row-backend">
+      <td class="mono left">Backend</td>
+      <td class="mono left muted">${allUpCount}/${latestUpstreams.length} servers UP${filterNote}</td>
+      <td class="ctr">-</td>
+      <td class="mono num">${fmtInt(sumCur)}</td>
+      <td class="mono num">${backendMax}</td>
+      <td class="mono num">-</td>
+      <td class="mono num">${fmtInt(sumPoolConn)}</td>
+      <td class="mono num">${fmtInt(sumPoolStrm)}</td>
+      <td class="mono num">${fmtInt(sumOk)}</td>
+      <td class="mono num">${fmtInt(sumErr)}</td>
+      <td class="mono num">${totErrPct}</td>
+      <td class="ctr">-</td>
+      <td class="ctr">-</td>
+      <td class="num">-</td>
+      <td class="ctr mono ${backendFg}">${backendStatus}</td>
+      <td class="mono num">${fmtInt(sumHealthyWeight)}</td>
+    </tr>
+  `;
+
+  tbody.innerHTML = serverRows + backendRow;
 }
 
 function renderConnections() {
   document.getElementById('tab-conns-count').textContent = latestConns.length;
-  const q = activeTab === 'conns'
+  const gq = scopeQuery();
+  const aq = activeTab === 'conns'
     ? document.getElementById('activity-filter').value.trim().toLowerCase()
     : '';
-  const filtered = latestConns.filter(c => !q || JSON.stringify(c).toLowerCase().includes(q));
+  const filtered = latestConns.filter(c => {
+    if (!gq && !aq) return true;
+    const hay = JSON.stringify(c).toLowerCase();
+    return (!gq || hay.includes(gq)) && (!aq || hay.includes(aq));
+  });
+
   const tbody = document.getElementById('conns-tbody');
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="9" class="empty-row">No active connections</td></tr>';
+    const msg = latestConns.length === 0 ? 'No active sessions' : 'No matching active sessions';
+    tbody.innerHTML = `<tr><td colspan="10" class="empty-cell">${msg}</td></tr>`;
     return;
   }
+
   tbody.innerHTML = filtered.map(c => {
-    const extra = c.sniffed_host ? '<span class="code-tag subtle">SNI</span>' : '';
+    const sniTag = c.sniffed_host ? ' <span class="hp-tag mono">SNI</span>' : '';
     const peerRole = c.upstream || c.username || '-';
     return `
-      <tr>
-        <td class="mono muted">#${c.id}</td>
-        <td>${esc(c.inbound)}<span class="code-tag subtle">${esc(c.mode)}</span></td>
-        <td class="mono">${esc(c.client_addr)}</td>
-        <td class="mono">${esc(c.target)}${extra}</td>
-        <td class="mono">${esc(peerRole)}</td>
-        <td><span class="code-tag">${esc(c.protocol)}</span></td>
+      <tr class="row-plain hoverable">
+        <td class="ctr mono muted">#${c.id}</td>
+        <td class="mono left">${esc(c.inbound)} <span class="hp-tag">${esc(c.mode)}</span></td>
+        <td class="mono left">${esc(c.client_addr)}</td>
+        <td class="mono left">${esc(c.target)}${sniTag}</td>
+        <td class="mono left">${esc(peerRole)}</td>
+        <td class="ctr"><span class="hp-tag mono">${esc(c.protocol)}</span></td>
         <td class="mono num">${fmtDuration(c.duration_ms)}</td>
-        <td class="mono num">${fmtBytes(c.bytes_tx)} / ${fmtBytes(c.bytes_rx)}</td>
-        <td class="num"><button class="btn-ghost-danger" onclick="disconnectConn(${c.id})">Disconnect</button></td>
+        <td class="mono num">${fmtBytes(c.bytes_tx)}</td>
+        <td class="mono num">${fmtBytes(c.bytes_rx)}</td>
+        <td class="ctr"><button type="button" class="hp-btn danger" onclick="disconnectConn(${c.id})">Kill</button></td>
       </tr>
     `;
   }).join('');
+}
+
+async function fetchAuditOnly() {
+  const filter = auditFilter();
+  try {
+    const aRes = await apiFetch('/api/audit/recent?limit=100&' + filter);
+    if (!aRes.ok) throw new Error('HTTP ' + aRes.status);
+    const audit = await aRes.json();
+    if (filter === auditFilter()) {
+      latestAudit = audit;
+      renderAudit();
+    }
+  } catch (e) {
+    console.warn(e);
+  }
 }
 
 function changeAuditKind() {
   latestAudit = [];
   renderAudit();
-  connectEvents();
-  refreshAll();
+  if (paused) {
+    fetchAuditOnly();
+    return;
+  }
+  stopLiveStream();
+  refreshAll(true).then((ok) => {
+    if (ok && !paused && !authRequired) connectEvents();
+  });
 }
 
 function auditFilter() {
-  return new URLSearchParams({event: document.getElementById('audit-kind').value}).toString();
+  return new URLSearchParams({ event: document.getElementById('audit-kind').value }).toString();
 }
 
 function renderAudit() {
   document.getElementById('tab-audit-count').textContent = latestAudit.length;
-  const q = activeTab === 'audit'
+  const gq = scopeQuery();
+  const aq = activeTab === 'audit'
     ? document.getElementById('activity-filter').value.trim().toLowerCase()
     : '';
-  const filtered = latestAudit.filter(a => !q || JSON.stringify(a).toLowerCase().includes(q));
+  const filtered = latestAudit.filter(a => {
+    if (!gq && !aq) return true;
+    const hay = JSON.stringify(a).toLowerCase();
+    return (!gq || hay.includes(gq)) && (!aq || hay.includes(aq));
+  });
+
   const tbody = document.getElementById('audit-tbody');
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="9" class="empty-row">No audit events recorded yet</td></tr>';
+    const msg = latestAudit.length === 0 ? 'No audit events recorded yet' : 'No matching audit events';
+    tbody.innerHTML = `<tr><td colspan="10" class="empty-cell">${msg}</td></tr>`;
     return;
   }
+
   tbody.innerHTML = filtered.slice(0, 100).map(a => {
-    const target = a.qname ? [a.qtype, a.qname].join(' ') : [a.method, a.target, a.path].filter(Boolean).join(' ');
-    const status = [a.status_code, a.status_source, a.rcode, a.delivery, a.reason || a.status].filter(Boolean).join(' ');
-    const successful = a.status === 'ok' || (a.status === 'responded' &&
-      (a.status_code == null || a.status_code < 400) && (!a.rcode || ['NOERROR', 'NXDOMAIN'].includes(a.rcode)));
-    const kind = successful ? 'ok' : (a.status === 'terminated' ? 'warn' : 'err');
-    const protocol = a.transport ? a.transport + ' → ' + a.resolver_transport : a.protocol;
+    const target = a.qname
+      ? [a.qtype, a.qname].filter(Boolean).join(' ')
+      : [a.method, a.target, a.path].filter(Boolean).join(' ');
+    const status = [a.status_code, a.status_source, a.rcode, a.delivery, a.reason || a.status]
+      .filter(Boolean)
+      .join(' ');
+    const successful = a.status === 'ok' || (
+      a.status === 'responded' &&
+      (a.status_code == null || a.status_code < 400) &&
+      (!a.rcode || ['NOERROR', 'NXDOMAIN'].includes(a.rcode))
+    );
+    const isWarn = !successful && (
+      a.status === 'terminated' ||
+      (a.status_code != null && a.status_code >= 400 && a.status_code < 500)
+    );
+    const rowCls = successful ? 'row-plain' : (isWarn ? 'row-warn' : 'row-down');
+    const stFg = successful ? 'ok-fg' : (isWarn ? 'warn-fg' : 'err-fg');
+
+    const protocol = a.transport ? (a.transport + ' -> ' + a.resolver_transport) : a.protocol;
     const details = a.event === 'dns_query'
-      ? [a.resolver, a.answer_count == null ? '' : 'answers: ' + a.answer_count, a.truncated ? 'TC' : '',
-         ...(a.answer_ips || []), a.answer_ips_omitted ? '…' : ''].filter(Boolean).join(' · ')
+      ? [
+          a.resolver,
+          a.answer_count == null ? '' : 'answers: ' + a.answer_count,
+          a.truncated ? 'TC' : '',
+          ...(a.answer_ips || []),
+          a.answer_ips_omitted ? '...' : ''
+        ].filter(Boolean).join(' · ')
       : (a.error || '');
-    const requestId = a.request_id == null ? '' : '<br><small>request #' + esc(a.request_id) + '</small>';
+    const requestId = a.request_id == null
+      ? ''
+      : '<span class="req-id-sub">req #' + esc(a.request_id) + '</span>';
     const peerRole = a.upstream || a.username || '-';
-    const txrx = (a.bytes_tx != null || a.bytes_rx != null)
-      ? `${fmtBytes(a.bytes_tx || 0)} / ${fmtBytes(a.bytes_rx || 0)}`
-      : '-';
     const ts = (a.ts || '').replace('T', ' ').replace('Z', '');
+
     return `
-      <tr>
-        <td class="mono muted">${esc(ts)}</td>
-        <td class="mono">${esc(a.event)}${requestId}</td>
-        <td class="mono muted">${esc(a.client_addr || '-')}</td>
-        <td class="mono" title="${esc(details)}">${esc(target || '-')}</td>
-        <td class="mono">${esc(peerRole)}</td>
-        <td>${protocol ? '<span class="code-tag">' + esc(protocol) + '</span>' : '<span class="muted">-</span>'}</td>
-        <td>
-          <span class="status-inline ${kind}" title="${esc(a.error || '')}">
-            <span class="status-dot ${kind}"></span>${esc(status)}
-          </span>
-        </td>
+      <tr class="${rowCls} hoverable" title="${esc(details || a.error || '')}">
+        <td class="mono muted left">${esc(ts)}</td>
+        <td class="mono bold left">${esc(a.event)}${requestId}</td>
+        <td class="mono left">${esc(a.client_addr || '-')}</td>
+        <td class="mono left">${esc(target || '-')}</td>
+        <td class="mono left">${esc(peerRole)}</td>
+        <td class="ctr">${protocol ? '<span class="hp-tag mono">' + esc(protocol) + '</span>' : '<span class="muted">-</span>'}</td>
+        <td class="ctr mono bold ${stFg}">${esc(status || '-')}</td>
         <td class="mono num">${a.duration_ms != null ? fmtDuration(a.duration_ms) : '-'}</td>
-        <td class="mono num">${txrx}</td>
+        <td class="mono num">${a.bytes_tx != null ? fmtBytes(a.bytes_tx) : '-'}</td>
+        <td class="mono num">${a.bytes_rx != null ? fmtBytes(a.bytes_rx) : '-'}</td>
       </tr>
     `;
   }).join('');
 }
 
-/* ---------- Interactive Throughput Chart ---------- */
-const CHART_PAD = { top: 12, right: 12, bottom: 20, left: 66 };
+/* ---------- Export CSV (HAProxy ;csv inspired, with formula-injection neutralization) ---------- */
+function csvCell(v) {
+  let s = String(v ?? '');
+  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) {
+    s = "'" + s;
+  }
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function exportCsv() {
+  if (!latestOverview) {
+    showToast('No stats loaded to export', true);
+    return;
+  }
+  const header = [
+    'pxname', 'svname', 'address', 'protocol', 'scur', 'smax',
+    'pool_conn', 'pool_strm', 'req_ok', 'req_err', 'err_pct',
+    'avg_ms', 'chk_mode', 'chk_status', 'chk_ms', 'chk_fail',
+    'status', 'status_secs', 'weight'
+  ];
+  const lines = [header.join(',')];
+
+  for (const f of buildFrontendRows()) {
+    lines.push([
+      f.name, 'FRONTEND', f.addr || '', f.mode || '', f.cur, '',
+      '', '', '', '', '', '', '', '', '', '', f.status, '', ''
+    ].map(csvCell).join(','));
+  }
+
+  let sumCur = 0, sumPC = 0, sumPS = 0, sumOk = 0, sumErr = 0, sumW = 0, upCnt = 0;
+  for (const u of latestUpstreams) {
+    const maxAct = u.max_active_connections != null ? u.max_active_connections : u.active_connections;
+    const tot = (u.total_ok || 0) + (u.total_err || 0);
+    const errPct = tot > 0 ? ((u.total_err / tot) * 100).toFixed(2) : '0.00';
+    const status = u.healthy ? 'UP' : (u.health_status === 'circuit_open' ? 'CIRCUIT_OPEN' : 'DOWN');
+    const hc = u.health_check;
+    const { failCount } = upstreamProbeMeta(u);
+    const chkStatus = !hc || !hc.last_checked_at
+      ? ''
+      : ((hc.last_error || hc.consecutive_failures > 0) ? 'FAIL' : 'OK');
+    if (u.healthy) { upCnt++; sumW += (u.weight || 0); }
+    sumCur += (u.active_connections || 0);
+    sumPC += (u.pool ? u.pool.active_connections : 0);
+    sumPS += (u.pool ? u.pool.active_streams : 0);
+    sumOk += (u.total_ok || 0);
+    sumErr += (u.total_err || 0);
+
+    lines.push([
+      'upstreams', u.name, u.address, u.protocol, u.active_connections, maxAct,
+      u.pool ? u.pool.active_connections : 0,
+      u.pool ? u.pool.active_streams : 0,
+      u.total_ok, u.total_err, errPct, u.avg_latency_ms,
+      hc ? hc.mode : '',
+      chkStatus,
+      hc && hc.last_latency_ms != null ? hc.last_latency_ms : '',
+      failCount,
+      status,
+      u.status_duration_secs != null ? u.status_duration_secs : '',
+      u.weight
+    ].map(csvCell).join(','));
+  }
+
+  if (latestUpstreams.length > 0) {
+    const totAll = sumOk + sumErr;
+    const totErrPct = totAll > 0 ? ((sumErr / totAll) * 100).toFixed(2) : '0.00';
+    const backendMax = latestOverview.backend_max_active_connections != null
+      ? latestOverview.backend_max_active_connections
+      : '';
+    lines.push([
+      'upstreams', 'BACKEND', '', latestOverview.routing_strategy || '',
+      sumCur, backendMax, sumPC, sumPS, sumOk, sumErr, totErrPct, '', '', '', '', '',
+      upCnt > 0 ? 'UP' : 'DOWN', '', sumW
+    ].map(csvCell).join(','));
+  }
+
+  const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const roleName = latestOverview.role || 'http-connect';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  a.href = url;
+  a.download = `http-connect-stats-${roleName}-${stamp}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast('Exported CSV snapshot', false);
+}
+
+/* ---------- Compact Interactive Throughput Chart ---------- */
+const CHART_PAD = { top: 8, right: 8, bottom: 10, left: 74 };
+
+function updateChartTooltip(canvasWidth) {
+  const tip = document.getElementById('chart-tooltip');
+  if (hoverIdx < 0 || hoverIdx >= rateHistory.length || rateHistory.length === 0) {
+    tip.style.display = 'none';
+    return;
+  }
+  const s = rateHistory[hoverIdx];
+  const secsAgo = rateHistory.length - 1 - hoverIdx;
+  const ac = s.active_conns != null ? ` · conns ${s.active_conns}` : '';
+  tip.textContent = `-${secsAgo}s · TX ${fmtRate(s.tx_bps || 0)} · RX ${fmtRate(s.rx_bps || 0)}${ac}`;
+  tip.style.display = 'block';
+  const anchorX = hoverX != null ? hoverX : CHART_PAD.left;
+  let left = anchorX + 10;
+  if (left + tip.offsetWidth + 6 > canvasWidth) {
+    left = anchorX - tip.offsetWidth - 10;
+  }
+  left = Math.max(4, Math.min(left, canvasWidth - tip.offsetWidth - 4));
+  tip.style.left = left + 'px';
+  tip.style.top = '4px';
+}
 
 function drawChart() {
+  const sec = document.getElementById('chart-section');
+  if (!sec || sec.classList.contains('hidden')) return;
   const canvas = document.getElementById('rate-chart');
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth;
@@ -1219,78 +1817,81 @@ function drawChart() {
 
   const cw = w - CHART_PAD.left - CHART_PAD.right;
   const ch = h - CHART_PAD.top - CHART_PAD.bottom;
+  if (cw <= 0 || ch <= 0) return;
 
   let peak = 0;
   for (const s of rateHistory) {
     if (s.tx_bps > peak) peak = s.tx_bps;
     if (s.rx_bps > peak) peak = s.rx_bps;
   }
-  document.getElementById('chart-peak').textContent = 'peak ' + fmtRate(peak);
+  document.getElementById('chart-peak').textContent = 'peak: ' + fmtRate(peak);
   const maxVal = Math.ceil(Math.max(peak, 1024) * 1.15);
 
-  const gridColor = cssVar('--hc-grid') || 'rgba(128,128,128,0.12)';
-  const mutedColor = cssVar('--hc-muted') || '#71717a';
-  const txColor = cssVar('--hc-tx') || '#2563eb';
-  const rxColor = cssVar('--hc-rx') || '#10b981';
-  const crossColor = cssVar('--hc-crosshair') || 'rgba(128,128,128,0.3)';
+  const gridColor = cssVar('--hp-chart-grid') || 'rgba(0,0,0,0.12)';
+  const mutedColor = cssVar('--hp-muted') || '#555555';
+  const txColor = cssVar('--hp-tx') || '#1d4ed8';
+  const rxColor = cssVar('--hp-rx') || '#047857';
+  const crossColor = cssVar('--hp-crosshair') || 'rgba(0,0,0,0.35)';
 
-  ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   ctx.lineWidth = 1;
 
-  for (let i = 0; i <= 3; i++) {
-    const y = CHART_PAD.top + (ch * i) / 3;
-    ctx.save();
+  for (let i = 0; i <= 2; i++) {
+    const y = CHART_PAD.top + (ch * i) / 2;
     ctx.strokeStyle = gridColor;
-    if (i > 0 && i < 3) ctx.setLineDash([3, 3]);
     ctx.beginPath();
     ctx.moveTo(CHART_PAD.left, y);
     ctx.lineTo(CHART_PAD.left + cw, y);
     ctx.stroke();
-    ctx.restore();
 
     ctx.fillStyle = mutedColor;
-    const labelVal = Math.round(maxVal * (1 - i / 3));
+    const labelVal = Math.round(maxVal * (1 - i / 2));
     ctx.fillText(fmtRate(labelVal), 2, y + 3.5);
   }
 
-  if (rateHistory.length < 2) return;
-
   const n = rateHistory.length;
-  const xAt = (idx) => CHART_PAD.left + (cw * idx) / Math.max(n - 1, 1);
-  const yAt = (val) => CHART_PAD.top + ch - (ch * (val || 0)) / maxVal;
-
-  function plotSeries(key, color, fillAlpha) {
-    ctx.beginPath();
-    rateHistory.forEach((s, idx) => {
-      const x = xAt(idx);
-      const y = yAt(s[key]);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.75;
-    ctx.lineJoin = 'round';
-    ctx.stroke();
-
-    const grad = ctx.createLinearGradient(0, CHART_PAD.top, 0, CHART_PAD.top + ch);
-    grad.addColorStop(0, fillAlpha);
-    grad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.lineTo(CHART_PAD.left + cw, CHART_PAD.top + ch);
-    ctx.lineTo(CHART_PAD.left, CHART_PAD.top + ch);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
+  if (n === 0) {
+    updateChartTooltip(w);
+    return;
   }
 
-  plotSeries('rx_bps', rxColor, 'rgba(16, 185, 129, 0.14)');
-  plotSeries('tx_bps', txColor, 'rgba(59, 130, 246, 0.14)');
+  const xAt = (idx) => (n === 1 ? CHART_PAD.left + cw : CHART_PAD.left + (cw * idx) / (n - 1));
+  const yAt = (val) => CHART_PAD.top + ch - (ch * (val || 0)) / maxVal;
+
+  if (n === 1) {
+    const s = rateHistory[0];
+    const x = xAt(0);
+    for (const [val, color] of [[s.rx_bps, rxColor], [s.tx_bps, txColor]]) {
+      ctx.beginPath();
+      ctx.arc(x, yAt(val), 3, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+    }
+  } else {
+    function plotSeries(key, color) {
+      ctx.beginPath();
+      rateHistory.forEach((s, idx) => {
+        const x = xAt(idx);
+        const y = yAt(s[key]);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.6;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+
+    plotSeries('rx_bps', rxColor);
+    plotSeries('tx_bps', txColor);
+  }
 
   if (hoverIdx >= 0 && hoverIdx < n) {
     const s = rateHistory[hoverIdx];
     const x = xAt(hoverIdx);
     ctx.save();
     ctx.strokeStyle = crossColor;
-    ctx.setLineDash([2, 3]);
+    ctx.setLineDash([2, 2]);
     ctx.beginPath();
     ctx.moveTo(x, CHART_PAD.top);
     ctx.lineTo(x, CHART_PAD.top + ch);
@@ -1299,10 +1900,11 @@ function drawChart() {
 
     for (const [val, color] of [[s.rx_bps, rxColor], [s.tx_bps, txColor]]) {
       ctx.beginPath();
-      ctx.arc(x, yAt(val), 3.5, 0, Math.PI * 2);
+      ctx.arc(x, yAt(val), 3, 0, Math.PI * 2);
       ctx.fillStyle = color;
       ctx.fill();
     }
+    updateChartTooltip(w);
   }
 }
 
@@ -1310,29 +1912,26 @@ function drawChart() {
   const canvas = document.getElementById('rate-chart');
   const tip = document.getElementById('chart-tooltip');
   canvas.addEventListener('mousemove', (e) => {
-    if (rateHistory.length < 2) return;
+    if (rateHistory.length === 0) return;
     const rect = canvas.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const cw = rect.width - CHART_PAD.left - CHART_PAD.right;
-    if (mx < CHART_PAD.left || mx > CHART_PAD.left + cw) {
+    if (cw <= 0 || mx < CHART_PAD.left || mx > CHART_PAD.left + cw) {
       hoverIdx = -1;
+      hoverX = null;
       tip.style.display = 'none';
       drawChart();
       return;
     }
-    const frac = (mx - CHART_PAD.left) / cw;
-    hoverIdx = Math.round(frac * (rateHistory.length - 1));
-    const s = rateHistory[hoverIdx];
-    const secsAgo = rateHistory.length - 1 - hoverIdx;
-    tip.textContent = `-${secsAgo}s · TX ${fmtRate(s.tx_bps || 0)} · RX ${fmtRate(s.rx_bps || 0)}`;
-    tip.style.display = 'block';
-    const left = Math.min(Math.max(mx + 12, CHART_PAD.left), rect.width - tip.offsetWidth - 8);
-    tip.style.left = left + 'px';
-    tip.style.top = '8px';
+    hoverX = mx;
+    hoverIdx = rateHistory.length === 1
+      ? 0
+      : Math.round(((mx - CHART_PAD.left) / cw) * (rateHistory.length - 1));
     drawChart();
   });
   canvas.addEventListener('mouseleave', () => {
     hoverIdx = -1;
+    hoverX = null;
     tip.style.display = 'none';
     drawChart();
   });
@@ -1343,10 +1942,10 @@ async function disconnectConn(id) {
   try {
     const res = await apiFetch('/api/connections/' + id, { method: 'DELETE' });
     if (res.ok) {
-      showToast('Disconnected #' + id, false);
-      refreshAll();
+      showToast('Terminated session #' + id, false);
+      refreshAll(true);
     } else {
-      showToast('Failed to disconnect #' + id, true);
+      showToast('Failed to terminate session #' + id, true);
     }
   } catch (e) {
     showToast(e.message, true);
@@ -1356,10 +1955,10 @@ async function disconnectConn(id) {
 async function triggerReload() {
   try {
     const res = await apiFetch('/api/reload', { method: 'POST' });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
       showToast('Upstreams reloaded -> v' + data.version, false);
-      refreshAll();
+      refreshAll(true);
     } else {
       showToast('Reload failed: ' + (data.error || res.statusText), true);
     }
@@ -1368,7 +1967,18 @@ async function triggerReload() {
   }
 }
 
-async function refreshAll() {
+function manualRefresh() {
+  refreshAll(true).then((ok) => {
+    if (ok && !paused && !authRequired && !window._es && !pollTimer) {
+      connectEvents();
+    }
+  });
+}
+
+async function refreshAll(force = false) {
+  if (paused && !force) return false;
+  if (refreshInFlight && !force) return false;
+  refreshInFlight = true;
   const filter = auditFilter();
   try {
     const [ovRes, cRes, uRes, aRes] = await Promise.all([
@@ -1377,47 +1987,113 @@ async function refreshAll() {
       apiFetch('/api/upstreams'),
       apiFetch('/api/audit/recent?limit=100&' + filter)
     ]);
-    if (ovRes.ok) applyOverview(await ovRes.json());
-    if (cRes.ok) { latestConns = await cRes.json(); renderConnections(); }
-    if (uRes.ok) renderUpstreams(await uRes.json());
-    if (aRes.ok) {
-      const audit = await aRes.json();
-      if (filter === auditFilter()) { latestAudit = audit; renderAudit(); }
+    for (const r of [ovRes, cRes, uRes, aRes]) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
     }
-    setStreamState('ok', authToken ? 'live (poll)' : 'live');
+    const [ov, conns, ups, audit] = await Promise.all([
+      ovRes.json(),
+      cRes.json(),
+      uRes.json(),
+      aRes.json()
+    ]);
+    authRequired = false;
+    latestConns = conns;
+    applyOverview(ov);
+    renderConnections();
+    renderUpstreams(ups);
+    if (filter === auditFilter()) {
+      latestAudit = audit;
+      renderAudit();
+    }
+    if (!paused) {
+      if (authToken) {
+        setStreamState('ok', 'LIVE (POLL)');
+      } else if (window._es && window._es.readyState === EventSource.OPEN) {
+        setStreamState('ok', 'SSE LIVE (1s)');
+      } else if (!window._es) {
+        setStreamState('warn', 'DISCONNECTED');
+      }
+    }
+    return true;
   } catch (e) {
+    if (e && e.status === 401) {
+      return false;
+    }
+    if (!paused) {
+      setStreamState('err', 'OFFLINE');
+    }
     console.warn(e);
+    return false;
+  } finally {
+    refreshInFlight = false;
   }
 }
 
+function schedulePoll() {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (paused || authRequired || !authToken) return;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    if (paused || authRequired || !authToken) return;
+    await refreshAll(false);
+    if (!paused && !authRequired && authToken) {
+      schedulePoll();
+    }
+  }, 1500);
+}
+
 function connectEvents() {
-  if (window._es) { window._es.close(); window._es = null; }
-  clearInterval(pollTimer);
+  stopLiveStream();
+  if (paused || authRequired) return;
   if (authToken) {
-    pollTimer = setInterval(refreshAll, 1500);
+    schedulePoll();
     return;
   }
   const es = new EventSource('/api/events?' + auditFilter());
   window._es = es;
-  es.onopen = () => setStreamState('ok', 'live');
+  es.onopen = () => {
+    if (window._es !== es || paused) return;
+    setStreamState('ok', 'SSE LIVE (1s)');
+  };
   es.onmessage = (ev) => {
+    if (window._es !== es || paused) return;
     try {
       const snap = JSON.parse(ev.data);
-      if (snap.overview) applyOverview(snap.overview);
-      if (snap.connections) { latestConns = snap.connections; renderConnections(); }
-      if (snap.upstreams) renderUpstreams(snap.upstreams);
-      if (snap.audit && window._es === es) { latestAudit = snap.audit; renderAudit(); }
+      if (snap.connections) { latestConns = snap.connections; }
+      if (snap.overview) { applyOverview(snap.overview); }
+      if (snap.connections) { renderConnections(); }
+      if (snap.upstreams) { renderUpstreams(snap.upstreams); }
+      if (snap.audit) { latestAudit = snap.audit; renderAudit(); }
     } catch (_) {}
   };
-  es.onerror = () => setStreamState('warn', 'reconnecting');
+  es.onerror = () => {
+    if (window._es !== es || paused) return;
+    if (es.readyState === EventSource.CLOSED) {
+      es.close();
+      window._es = null;
+      // Probe API to distinguish 401 Auth Required vs server offline.
+      refreshAll(true);
+    } else {
+      setStreamState('warn', 'RECONNECTING');
+    }
+  };
 }
 
 window.addEventListener('resize', drawChart);
-window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', drawChart);
+if (window.matchMedia) {
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    if (currentThemePref() === 'auto') applyTheme('auto');
+  });
+}
 applyTheme(currentThemePref());
+initChartPref();
 updateAuthIndicator();
-refreshAll();
-connectEvents();
+refreshAll(true).then((ok) => {
+  if (ok && !paused && !authRequired) connectEvents();
+});
 </script>
 </body>
 </html>

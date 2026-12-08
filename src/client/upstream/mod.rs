@@ -42,12 +42,19 @@ struct PassiveCircuitState {
     open_epoch: u64,
 }
 
+struct StatusTracker {
+    status: &'static str,
+    since: Instant,
+}
+
 pub(crate) struct UpstreamRuntime {
     pub(crate) cfg: UpstreamConfig,
     client: UpstreamClient,
     pub(crate) active_health: Option<ActiveHealthRuntime>,
     passive: Mutex<PassiveCircuitState>,
+    status_tracker: Mutex<StatusTracker>,
     active_conns: Arc<AtomicUsize>,
+    max_active_conns: AtomicUsize,
     total_ok: AtomicU64,
     total_err: AtomicU64,
     avg_latency_ms: AtomicU64,
@@ -83,11 +90,79 @@ impl UpstreamRuntime {
                 unhealthy_until: None,
                 open_epoch: 0,
             }),
+            status_tracker: Mutex::new(StatusTracker {
+                status: "healthy",
+                since: Instant::now(),
+            }),
             active_conns: Arc::new(AtomicUsize::new(0)),
+            max_active_conns: AtomicUsize::new(0),
             total_ok: AtomicU64::new(0),
             total_err: AtomicU64::new(0),
             avg_latency_ms: AtomicU64::new(0),
         })
+    }
+
+    /// Atomically evaluates active and passive health under `status_tracker` (strict lock order:
+    /// `status_tracker` -> `active_health.state` -> `passive`) so concurrent snapshotters can never
+    /// overwrite a newer transition with stale booleans.
+    fn sync_and_read_health(
+        &self,
+        now: Instant,
+        expired_hint: Option<Instant>,
+        force_reopen: bool,
+    ) -> (bool, &'static str, u64, u32, Option<HealthCheckSnapshot>) {
+        let mut tracker = self
+            .status_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hc_snap = self
+            .active_health
+            .as_ref()
+            .map(ActiveHealthRuntime::snapshot);
+        let active_healthy = hc_snap.as_ref().is_none_or(|s| s.healthy);
+        let (passive_healthy, passive_expired_at, consecutive_failures) = {
+            let st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+            let (ok, expired_at) = match st.unhealthy_until {
+                Some(until) if now < until => (false, None),
+                Some(until) => (true, Some(until)),
+                None => (true, expired_hint.filter(|&u| now >= u)),
+            };
+            (ok, expired_at, st.consecutive_failures)
+        };
+        let healthy = active_healthy && passive_healthy;
+        let current_status = if !active_healthy {
+            "unhealthy"
+        } else if !passive_healthy {
+            "circuit_open"
+        } else {
+            "healthy"
+        };
+
+        if tracker.status != current_status {
+            let changed_at = if tracker.status == "circuit_open" && current_status == "healthy" {
+                passive_expired_at.unwrap_or(now).min(now)
+            } else {
+                now
+            };
+            tracker.status = current_status;
+            tracker.since = changed_at;
+        } else if force_reopen && current_status == "circuit_open" {
+            tracker.since = now;
+        }
+
+        let duration_secs = now.saturating_duration_since(tracker.since).as_secs();
+        (
+            healthy,
+            tracker.status,
+            duration_secs,
+            consecutive_failures,
+            hc_snap,
+        )
+    }
+
+    /// Syncs `status_tracker` with current active & passive health under strict lock order.
+    pub(crate) fn sync_health_status(&self) {
+        let _ = self.sync_and_read_health(Instant::now(), None, false);
     }
 
     pub(crate) fn is_active_healthy(&self) -> bool {
@@ -122,25 +197,37 @@ impl UpstreamRuntime {
     /// Resets the passive circuit breaker ONLY if it is still open for `expected_epoch`.
     /// Never modifies passive failure counts while the circuit is closed.
     pub(crate) fn clear_passive_circuit_breaker(&self, expected_epoch: u64) -> bool {
-        let mut st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
-        let is_open_for_epoch = st.open_epoch == expected_epoch
-            && st
-                .unhealthy_until
-                .is_some_and(|until| Instant::now() < until);
-        if is_open_for_epoch {
-            st.unhealthy_until = None;
-            st.consecutive_failures = 0;
-            true
-        } else {
-            false
+        let cleared = {
+            let mut st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+            let is_open_for_epoch = st.open_epoch == expected_epoch
+                && st
+                    .unhealthy_until
+                    .is_some_and(|until| Instant::now() < until);
+            if is_open_for_epoch {
+                st.unhealthy_until = None;
+                st.consecutive_failures = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.sync_health_status();
         }
+        cleared
     }
 
     fn record_success(&self, latency_ms: u64) {
-        {
+        let now = Instant::now();
+        let prev_until = {
             let mut st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = st.unhealthy_until.take();
             st.consecutive_failures = 0;
-            st.unhealthy_until = None;
+            prev
+        };
+        if let Some(until) = prev_until {
+            let expired_hint = (now >= until).then_some(until);
+            let _ = self.sync_and_read_health(now, expired_hint, false);
         }
         self.total_ok.fetch_add(1, Ordering::Relaxed);
         // Simple exponential moving average (alpha = 0.25)
@@ -155,19 +242,32 @@ impl UpstreamRuntime {
 
     fn record_failure(&self, threshold: u32, cooldown: Duration) {
         self.total_err.fetch_add(1, Ordering::Relaxed);
-        let mut st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
-        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-        if st.consecutive_failures >= threshold {
-            st.unhealthy_until = Some(Instant::now() + cooldown);
-            st.open_epoch = st.open_epoch.saturating_add(1);
-            let failures = st.consecutive_failures;
-            drop(st);
-            tracing::warn!(
-                upstream = %self.cfg.name,
-                failures,
-                cooldown_secs = cooldown.as_secs(),
-                "upstream circuit breaker opened"
-            );
+        let now = Instant::now();
+        let (opened, expired_prev) = {
+            let mut st = self.passive.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_until = st.unhealthy_until;
+            let expired = prev_until.filter(|&u| now >= u);
+            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+            if st.consecutive_failures >= threshold {
+                st.unhealthy_until = Some(now + cooldown);
+                st.open_epoch = st.open_epoch.saturating_add(1);
+                let failures = st.consecutive_failures;
+                drop(st);
+                tracing::warn!(
+                    upstream = %self.cfg.name,
+                    failures,
+                    cooldown_secs = cooldown.as_secs(),
+                    "upstream circuit breaker opened"
+                );
+                (true, expired)
+            } else {
+                (false, expired)
+            }
+        };
+        if opened {
+            let _ = self.sync_and_read_health(now, None, expired_prev.is_some());
+        } else if let Some(until) = expired_prev {
+            let _ = self.sync_and_read_health(now, Some(until), false);
         }
     }
 
@@ -263,14 +363,16 @@ impl UpstreamRuntime {
     }
 }
 
-/// RAII guard decrementing an upstream's active connection count when the tunnel closes.
+/// RAII guard decrementing an upstream's and backend's active connection counts when the tunnel closes.
 pub struct UpstreamConnGuard {
     counter: Arc<AtomicUsize>,
+    backend_counter: Arc<AtomicUsize>,
 }
 
 impl Drop for UpstreamConnGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::Relaxed);
+        self.backend_counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -294,8 +396,10 @@ pub struct UpstreamSnapshot {
     pub weight: u32,
     pub healthy: bool,
     pub health_status: String,
+    pub status_duration_secs: u64,
     pub consecutive_failures: u32,
     pub active_connections: usize,
+    pub max_active_connections: usize,
     pub total_ok: u64,
     pub total_err: u64,
     pub avg_latency_ms: u64,
@@ -309,6 +413,8 @@ pub struct UpstreamManager {
     routing: RoutingConfig,
     pub(crate) upstreams: Vec<UpstreamRuntime>,
     balancer: Balancer,
+    backend_active_conns: Arc<AtomicUsize>,
+    backend_max_active_conns: AtomicUsize,
 }
 
 impl UpstreamManager {
@@ -327,11 +433,17 @@ impl UpstreamManager {
             routing: cfg.routing.clone(),
             upstreams,
             balancer: Balancer::default(),
+            backend_active_conns: Arc::new(AtomicUsize::new(0)),
+            backend_max_active_conns: AtomicUsize::new(0),
         })
     }
 
     pub fn routing(&self) -> &RoutingConfig {
         &self.routing
+    }
+
+    pub fn max_active_connections(&self) -> usize {
+        self.backend_max_active_conns.load(Ordering::Relaxed)
     }
 
     pub fn len(&self) -> usize {
@@ -403,7 +515,11 @@ impl UpstreamManager {
                 Ok((stream, protocol)) => {
                     let connect_ms = start.elapsed().as_millis() as u64;
                     u.record_success(connect_ms);
-                    u.active_conns.fetch_add(1, Ordering::Relaxed);
+                    let active_now = u.active_conns.fetch_add(1, Ordering::Relaxed) + 1;
+                    u.max_active_conns.fetch_max(active_now, Ordering::Relaxed);
+                    let backend_now = self.backend_active_conns.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend_max_active_conns
+                        .fetch_max(backend_now, Ordering::Relaxed);
                     return Ok(ConnectedTunnel {
                         stream,
                         upstream_name: u.cfg.name.clone(),
@@ -413,6 +529,7 @@ impl UpstreamManager {
                         retries: attempt,
                         _guard: UpstreamConnGuard {
                             counter: u.active_conns.clone(),
+                            backend_counter: self.backend_active_conns.clone(),
                         },
                     });
                 }
@@ -449,21 +566,8 @@ impl UpstreamManager {
         self.upstreams
             .iter()
             .map(|u| {
-                let hc_snap = u.active_health.as_ref().map(ActiveHealthRuntime::snapshot);
-                let active_healthy = hc_snap.as_ref().is_none_or(|s| s.healthy);
-                let (passive_healthy, consecutive_failures) = {
-                    let st = u.passive.lock().unwrap_or_else(|e| e.into_inner());
-                    let ok = st.unhealthy_until.is_none_or(|until| now >= until);
-                    (ok, st.consecutive_failures)
-                };
-                let healthy = active_healthy && passive_healthy;
-                let health_status = if !active_healthy {
-                    "unhealthy"
-                } else if !passive_healthy {
-                    "circuit_open"
-                } else {
-                    "healthy"
-                };
+                let (healthy, health_status, status_duration_secs, consecutive_failures, hc_snap) =
+                    u.sync_and_read_health(now, None, false);
                 UpstreamSnapshot {
                     name: u.cfg.name.clone(),
                     address: u.cfg.address.clone(),
@@ -471,8 +575,10 @@ impl UpstreamManager {
                     weight: u.cfg.weight,
                     healthy,
                     health_status: health_status.to_string(),
+                    status_duration_secs,
                     consecutive_failures,
                     active_connections: u.active_conns.load(Ordering::Relaxed),
+                    max_active_connections: u.max_active_conns.load(Ordering::Relaxed),
                     total_ok: u.total_ok.load(Ordering::Relaxed),
                     total_err: u.total_err.load(Ordering::Relaxed),
                     avg_latency_ms: u.avg_latency_ms.load(Ordering::Relaxed),
@@ -493,4 +599,159 @@ fn is_target_level_rejection(err: &Error) -> bool {
         Error::ConnectRejected { status, .. }
             if (400..500).contains(status) && !matches!(*status, 407 | 408 | 429)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::config::HealthCheckMode;
+    use std::path::Path;
+
+    fn make_runtime(with_active_hc: bool) -> UpstreamRuntime {
+        let parsed = UpstreamsConfig::parse_str(
+            r#"
+[[upstreams]]
+name = "u1"
+address = "127.0.0.1:8080"
+protocol = "http1"
+"#,
+            Path::new("."),
+        )
+        .unwrap();
+        let cfg = parsed.upstreams.into_iter().next().unwrap();
+        let hc = HealthCheckConfig {
+            enabled: with_active_hc,
+            mode: HealthCheckMode::Handshake,
+            unhealthy_threshold: 2,
+            healthy_threshold: 2,
+            ..HealthCheckConfig::default()
+        };
+        let mut tls_cache = InnerProbeTlsCache::default();
+        UpstreamRuntime::new(cfg, &hc, &mut tls_cache).unwrap()
+    }
+
+    #[test]
+    fn status_duration_backdates_expired_passive_circuit_on_record_success() {
+        let rt = make_runtime(false);
+        let t0 = Instant::now();
+
+        // Simulate a passive circuit breaker that opened 6s ago and expired 3s ago.
+        {
+            let mut tracker = rt.status_tracker.lock().unwrap();
+            tracker.status = "circuit_open";
+            tracker.since = t0 - Duration::from_secs(6);
+        }
+        {
+            let mut st = rt.passive.lock().unwrap();
+            st.consecutive_failures = 3;
+            st.unhealthy_until = Some(t0 - Duration::from_secs(3));
+            st.open_epoch = 1;
+        }
+
+        // No snapshot occurred after expiry; a request succeeds now.
+        rt.record_success(12);
+
+        let (healthy, status, dur, failures, _) =
+            rt.sync_and_read_health(Instant::now(), None, false);
+        assert!(healthy);
+        assert_eq!(status, "healthy");
+        assert_eq!(failures, 0);
+        // Should backdate to expiry (~3s ago), not reset to 0s.
+        assert!(
+            (2..=5).contains(&dur),
+            "expected backdated duration ~3s, got {dur}s"
+        );
+    }
+
+    #[test]
+    fn status_duration_resets_when_passive_circuit_reopens_after_expiry() {
+        let rt = make_runtime(false);
+        let t0 = Instant::now();
+
+        // Circuit opened 6s ago and expired 3s ago without an intermediate snapshot.
+        {
+            let mut tracker = rt.status_tracker.lock().unwrap();
+            tracker.status = "circuit_open";
+            tracker.since = t0 - Duration::from_secs(6);
+        }
+        {
+            let mut st = rt.passive.lock().unwrap();
+            st.consecutive_failures = 3;
+            st.unhealthy_until = Some(t0 - Duration::from_secs(3));
+            st.open_epoch = 1;
+        }
+
+        // A fresh failure re-opens the circuit breaker now.
+        rt.record_failure(3, Duration::from_secs(30));
+
+        let (healthy, status, dur, _, _) = rt.sync_and_read_health(Instant::now(), None, false);
+        assert!(!healthy);
+        assert_eq!(status, "circuit_open");
+        assert!(
+            dur <= 1,
+            "expected fresh circuit_open duration near 0s, got {dur}s"
+        );
+    }
+
+    #[test]
+    fn status_duration_resets_on_clear_passive_circuit_and_active_transitions() {
+        let rt = make_runtime(true);
+        let t0 = Instant::now();
+
+        // 1. Open passive circuit breaker and age tracker to simulate elapsed time.
+        rt.record_failure(1, Duration::from_secs(60));
+        {
+            let mut tracker = rt.status_tracker.lock().unwrap();
+            assert_eq!(tracker.status, "circuit_open");
+            tracker.since = t0 - Duration::from_secs(5);
+        }
+
+        // 2. Active probe clears passive breaker early -> transitions to healthy at now (~0s).
+        let epoch = rt.passive_open_epoch().expect("circuit should be open");
+        assert!(rt.clear_passive_circuit_breaker(epoch));
+        let (healthy, status, dur, _, _) = rt.sync_and_read_health(Instant::now(), None, false);
+        assert!(healthy);
+        assert_eq!(status, "healthy");
+        assert!(dur <= 1, "expected early recovery duration ~0s, got {dur}s");
+
+        // 3. Age healthy duration, then fail active checks to reach unhealthy_threshold=2.
+        {
+            let mut tracker = rt.status_tracker.lock().unwrap();
+            tracker.since = t0 - Duration::from_secs(5);
+        }
+        let hc = rt.active_health.as_ref().unwrap();
+        let _ = hc.record_result(&Err("boom1".into()), 10, None);
+        let (tr, _) = hc.record_result(&Err("boom2".into()), 10, None);
+        assert_eq!(
+            tr,
+            crate::client::upstream::health::ProbeOutcomeTransition::MarkedUnhealthy
+        );
+        rt.sync_health_status();
+
+        let (healthy, status, dur, _, _) = rt.sync_and_read_health(Instant::now(), None, false);
+        assert!(!healthy);
+        assert_eq!(status, "unhealthy");
+        assert!(
+            dur <= 1,
+            "expected fresh unhealthy duration ~0s, got {dur}s"
+        );
+
+        // 4. Recover via active probes -> back to healthy with fresh duration.
+        {
+            let mut tracker = rt.status_tracker.lock().unwrap();
+            tracker.since = t0 - Duration::from_secs(5);
+        }
+        let _ = hc.record_result(&Ok(()), 5, None);
+        let (tr, _) = hc.record_result(&Ok(()), 5, None);
+        assert_eq!(
+            tr,
+            crate::client::upstream::health::ProbeOutcomeTransition::MarkedHealthy
+        );
+        rt.sync_health_status();
+
+        let (healthy, status, dur, _, _) = rt.sync_and_read_health(Instant::now(), None, false);
+        assert!(healthy);
+        assert_eq!(status, "healthy");
+        assert!(dur <= 1, "expected fresh healthy duration ~0s, got {dur}s");
+    }
 }

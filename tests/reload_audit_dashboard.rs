@@ -95,15 +95,16 @@ listen = "127.0.0.1:0"
     let runtime = ClientRuntime::start(resolved).await.unwrap();
     let admin_addr = runtime.admin_addr.expect("admin addr");
 
-    // 1. Dashboard HTML and vendored Pico CSS are served at `/` and `/assets/pico.min.css`
+    // 1. Self-contained HAProxy-style Dashboard HTML is served at `/` with no external CSS route
     let (code, html) = http_request(admin_addr, "GET", "/", None).await;
     assert_eq!(code, 200);
     assert!(html.contains("http-connect Dashboard"));
-    assert!(html.contains("/assets/pico.min.css"));
+    assert!(html.contains("FRONTENDS / LISTENERS"));
+    assert!(html.contains("BACKEND: upstreams"));
+    assert!(!html.contains("/assets/pico.min.css"));
 
-    let (code, css) = http_request(admin_addr, "GET", "/assets/pico.min.css", None).await;
-    assert_eq!(code, 200);
-    assert!(css.contains("Pico CSS"));
+    let (code, _) = http_request(admin_addr, "GET", "/assets/pico.min.css", None).await;
+    assert_eq!(code, 404);
 
     // 2. Protected `/api/overview` rejects missing token and accepts valid Bearer token
     let (code, _) = http_request(admin_addr, "GET", "/api/overview", None).await;
@@ -114,6 +115,8 @@ listen = "127.0.0.1:0"
     assert_eq!(code, 200);
     let ov: serde_json::Value = serde_json::from_str(&ov_body).unwrap();
     assert_eq!(ov["role"], "hc-client");
+    assert_eq!(ov["routing_strategy"], "failover");
+    assert_eq!(ov["max_active_connections"], 0);
     assert_eq!(ov["reload"]["reloadable"], true);
     assert_eq!(ov["reload"]["version"], 1);
 
@@ -139,6 +142,14 @@ listen = "127.0.0.1:0"
         assert_eq!(resp, b"ping-v1");
         t.await.unwrap();
     }
+
+    let (code, up_body) =
+        http_request(admin_addr, "GET", "/api/upstreams", Some("admin-tok-123")).await;
+    assert_eq!(code, 200);
+    let ups: serde_json::Value = serde_json::from_str(&up_body).unwrap();
+    assert_eq!(ups[0]["name"], "upstream-v1");
+    assert!(ups[0]["max_active_connections"].as_u64().unwrap() >= 1);
+    assert!(ups[0]["status_duration_secs"].is_u64());
 
     // 4. Write invalid TOML -> reload via API must fail gracefully and keep v1 active
     std::fs::write(&upstreams_path, "this is not valid = [ toml").unwrap();
@@ -169,7 +180,7 @@ protocol = "http1"
     assert!(reload_json["version"].as_u64().unwrap() >= 2);
     assert_eq!(runtime.reloader.snapshots()[0].name, "upstream-v2");
 
-    // 6. Verify traffic now flows through `upstream-v2`
+    // 6. Verify traffic now flows through `upstream-v2` and overview reflects new strategy & peak conns
     {
         let (mut c_end, in_stream) = tokio::io::duplex(2048);
         let t = tokio::spawn(handle_client_stream(
@@ -191,6 +202,14 @@ protocol = "http1"
         assert_eq!(resp, b"ping-v2");
         t.await.unwrap();
     }
+
+    let (code, ov2_body) =
+        http_request(admin_addr, "GET", "/api/overview", Some("admin-tok-123")).await;
+    assert_eq!(code, 200);
+    let ov2: serde_json::Value = serde_json::from_str(&ov2_body).unwrap();
+    assert_eq!(ov2["routing_strategy"], "round_robin");
+    assert!(ov2["max_active_connections"].as_u64().unwrap() >= 1);
+    assert!(ov2["backend_max_active_connections"].as_u64().unwrap() >= 1);
 
     // 7. Verify Prometheus `/metrics` output
     let (code, prom) = http_request(admin_addr, "GET", "/metrics", None).await;
@@ -1218,4 +1237,59 @@ address = "127.0.0.1:1"
     assert_ne!(saved[2]["request_id"], saved[0]["request_id"]);
     assert_eq!(saved[1]["event"], "test_marker");
     assert!(saved[1].get("request_id").is_none());
+}
+
+#[tokio::test]
+async fn hc_server_dashboard_and_overview_fields() {
+    let cfg = ServerConfig {
+        admin: AdminConfig {
+            enabled: true,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            dashboard: true,
+            metrics: true,
+            auth_token: None,
+        },
+        auth: ServerAuthConfig::default(),
+        acl: ServerAclConfig::default(),
+        listeners: vec![ServerListenerConfig {
+            name: "edge (h1)".into(),
+            protocol: ServerProtocol::Http1,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            tls: None,
+        }],
+        ..ServerConfig::default()
+    };
+    let rt = ServerRuntime::start(cfg).await.unwrap();
+    let admin_addr = rt.admin_addr.expect("server admin addr");
+    let bound_listener = rt.bound_listeners[0].2;
+
+    let (code, html) = http_request(admin_addr, "GET", "/", None).await;
+    assert_eq!(code, 200);
+    assert!(html.contains("http-connect Dashboard"));
+    assert!(!html.contains("/assets/pico.min.css"));
+
+    let (code, _) = http_request(admin_addr, "GET", "/assets/pico.min.css", None).await;
+    assert_eq!(code, 404);
+
+    let (code, ov_body) = http_request(admin_addr, "GET", "/api/overview", None).await;
+    assert_eq!(code, 200);
+    let ov: serde_json::Value = serde_json::from_str(&ov_body).unwrap();
+    assert_eq!(ov["role"], "hc-server");
+    assert!(ov["routing_strategy"].is_null());
+    assert!(ov["backend_max_active_connections"].is_null());
+    assert!(ov["reload"].is_null());
+    assert_eq!(ov["max_active_connections"], 0);
+    assert_eq!(
+        ov["listeners"],
+        serde_json::json!([format!("edge (h1) (http1 @ {bound_listener})")])
+    );
+
+    let (code, up_body) = http_request(admin_addr, "GET", "/api/upstreams", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&up_body).unwrap(),
+        serde_json::json!([])
+    );
+
+    rt.shutdown().await;
 }
