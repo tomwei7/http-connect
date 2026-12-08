@@ -74,9 +74,20 @@ pub struct EventLabels {
     pub event: String,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct DnsLabels {
+    pub inbound: &'static str,
+    pub resolver: &'static str,
+    pub result: &'static str,
+}
+
 /// Prometheus metrics registry shared by `hc-client` and `hc-server`.
 pub struct Metrics {
     registry: Registry,
+    pub dns_queries: Family<DnsLabels, Counter>,
+    pub dns_inflight: Gauge,
+    pub dns_duration: Histogram,
+    pub dns_truncated: Counter,
     pub connections_active: Family<ActiveConnLabels, Gauge>,
     pub connections_total: Family<TotalConnLabels, Counter>,
     pub connection_duration_seconds: Family<DurationLabels, Histogram>,
@@ -222,8 +233,37 @@ impl Metrics {
             audit_dropped_total.clone(),
         );
 
+        let dns_queries = Family::default();
+        let dns_inflight = Gauge::default();
+        let dns_duration = Histogram::new(exponential_buckets(0.001, 2.0, 16));
+        let dns_truncated = Counter::default();
+        registry.register(
+            "http_connect_dns_queries",
+            "DNS queries by transport and outcome",
+            dns_queries.clone(),
+        );
+        registry.register(
+            "http_connect_dns_inflight",
+            "Current DNS queries",
+            dns_inflight.clone(),
+        );
+        registry.register(
+            "http_connect_dns_duration_seconds",
+            "DNS processing duration",
+            dns_duration.clone(),
+        );
+        registry.register(
+            "http_connect_dns_udp_truncated",
+            "Locally truncated UDP replies",
+            dns_truncated.clone(),
+        );
+
         Arc::new(Self {
             registry,
+            dns_queries,
+            dns_inflight,
+            dns_duration,
+            dns_truncated,
             connections_active,
             connections_total,
             connection_duration_seconds,

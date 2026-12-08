@@ -51,6 +51,22 @@ struct ReloadState {
     last_observed_bytes: Option<Vec<u8>>,
 }
 
+/// DNS sessions belong to the published routing generation. A transparent tunnel holding an old
+/// manager does not retain DNS sessions after the last DNS query from that generation finishes.
+pub(super) struct Generation {
+    pub manager: Arc<UpstreamManager>,
+    pub dns_pool: std::sync::OnceLock<super::dns::DnsPool>,
+}
+
+impl Generation {
+    fn new(manager: Arc<UpstreamManager>) -> Self {
+        Self {
+            manager,
+            dns_pool: Default::default(),
+        }
+    }
+}
+
 /// Manages the active `UpstreamManager` via lock-free `ArcSwap` and handles dynamic hot reload
 /// **exclusively** when `upstreams_file` (external file mode) is configured.
 ///
@@ -59,7 +75,7 @@ pub struct UpstreamsReloader {
     source: UpstreamsSource,
     pre_check_hook: Option<ReloadHookConfig>,
     shutdown: CancellationToken,
-    current: Arc<ArcSwap<UpstreamManager>>,
+    current: ArcSwap<Generation>,
     /// Per-generation cancellation token for active upstream health check tasks.
     /// `None` until `start_health_checks()` is called; replaced and cancelled on every reload.
     health_check_gen: std::sync::Mutex<Option<CancellationToken>>,
@@ -119,7 +135,7 @@ impl UpstreamsReloader {
             source,
             pre_check_hook: reload_cfg.pre_check_hook.clone(),
             shutdown,
-            current: Arc::new(ArcSwap::from_pointee(initial)),
+            current: ArcSwap::from_pointee(Generation::new(Arc::new(initial))),
             health_check_gen: std::sync::Mutex::new(None),
             health_check_tasks: TaskTracker::new(),
             reload_state: tokio::sync::Mutex::new(ReloadState {
@@ -162,7 +178,7 @@ impl UpstreamsReloader {
             *guard = Some(next.clone());
             // Load `current` while holding `health_check_gen` to prevent a TOCTOU race with a
             // concurrent `swap_manager` from an early `/api/reload`.
-            (self.current.load_full(), next)
+            (self.current(), next)
         };
         self.metrics.sync_upstreams(&mgr.snapshots());
         spawn_health_checks(
@@ -195,7 +211,8 @@ impl UpstreamsReloader {
                 .health_check_gen
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            self.current.store(new_mgr.clone());
+            self.current
+                .store(Arc::new(Generation::new(new_mgr.clone())));
             if guard.is_none() || self.shutdown.is_cancelled() {
                 None
             } else {
@@ -222,6 +239,10 @@ impl UpstreamsReloader {
 
     /// Lock-free load of the currently active `UpstreamManager`.
     pub fn current(&self) -> Arc<UpstreamManager> {
+        self.current.load().manager.clone()
+    }
+
+    pub(super) fn generation(&self) -> Arc<Generation> {
         self.current.load_full()
     }
 

@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod dns;
 pub mod inbound;
 pub mod iptables;
 pub mod pool;
@@ -41,6 +42,7 @@ pub struct ClientRuntime {
     pub registry: Arc<ConnRegistry>,
     pub reloader: Arc<UpstreamsReloader>,
     pub admin_addr: Option<SocketAddr>,
+    pub dns_addr: Option<SocketAddr>,
     pub bound_inbounds: Vec<(String, SocketAddr)>,
     pub cancel: CancellationToken,
     iptables_guard: Option<IptablesGuard>,
@@ -120,6 +122,17 @@ impl ClientRuntime {
             bound_listeners.push((resolved_cfg, listener));
         }
 
+        let dns_listener = match &cfg.main.dns {
+            Some(config) => {
+                Some(dns::Listener::bind(config.clone(), reloader.clone(), metrics.clone()).await?)
+            }
+            None => None,
+        };
+        let dns_addr = dns_listener.as_ref().map(|listener| listener.addr);
+        if let Some(addr) = dns_addr {
+            listener_labels.push(format!("DNS (UDP/TCP @ {addr})"));
+        }
+
         // Install optional automatic iptables rules using the actual bound listener addresses.
         let iptables_guard = IptablesGuard::install(&cfg.main.iptables, &resolved_inbounds)?;
 
@@ -140,6 +153,9 @@ impl ClientRuntime {
         // Spawn background subsystems & accept loops only after all fallible startup steps succeed
         // so early errors never leak watchers, hooks, or samplers.
         let mut tasks = JoinSet::new();
+        if let Some(listener) = dns_listener {
+            tasks.spawn(listener.run(cancel.clone()));
+        }
         registry.spawn_rate_sampler(cancel.clone());
         reloader.start_health_checks();
         reloader.spawn_watchers(&cfg.main.reload, cancel.clone(), &mut tasks);
@@ -241,6 +257,7 @@ impl ClientRuntime {
             reloader,
             admin_addr,
             bound_inbounds,
+            dns_addr,
             cancel,
             iptables_guard,
             conn_tracker,

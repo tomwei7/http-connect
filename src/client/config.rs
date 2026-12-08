@@ -23,6 +23,7 @@ pub struct ClientConfig {
     pub relay: RelayConfig,
     pub iptables: IptablesConfig,
     pub inbounds: Vec<InboundConfig>,
+    pub dns: Option<super::dns::DnsConfig>,
     /// Inline routing configuration (only used when `upstreams_file` is not set).
     pub routing: Option<RoutingConfig>,
     /// Inline upstreams (mutually exclusive with `upstreams_file`; disables dynamic reload).
@@ -726,6 +727,11 @@ impl ClientConfig {
             .map_err(|e| Error::Config(format!("failed to parse client config TOML: {e}")))?;
 
         main.validate_base()?;
+        if let Some(dns) = &mut main.dns
+            && let Some(path) = &dns.ca_cert
+        {
+            dns.ca_cert = Some(resolve_relative_path(base_dir, path));
+        }
 
         if let Some(hook) = &mut main.reload.pre_check_hook
             && let Some(dir) = &hook.working_dir
@@ -783,9 +789,17 @@ impl ClientConfig {
     }
 
     pub fn validate_base(&self) -> Result<()> {
-        if self.inbounds.is_empty() {
+        if let Some(dns) = &self.dns {
+            dns.validate()?;
+        }
+        if self.inbounds.is_empty() && self.iptables.enabled {
             return Err(Error::Config(
-                "at least one [[inbounds]] listener must be configured".into(),
+                "automatic iptables requires a transparent inbound".into(),
+            ));
+        }
+        if self.inbounds.is_empty() && self.dns.is_none() {
+            return Err(Error::Config(
+                "at least one [[inbounds]] listener or [dns] must be configured".into(),
             ));
         }
 
