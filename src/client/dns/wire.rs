@@ -124,6 +124,61 @@ impl Packet {
     }
 }
 
+pub(super) fn audit_question(query: &[u8]) -> Option<(String, String)> {
+    let question = Message::from_slice(query).ok()?.sole_question().ok()?;
+    Some((
+        question.qname().fmt_with_dot().to_string(),
+        question.qtype().to_string(),
+    ))
+}
+
+/// Inspect only the final client response. Its answer section may have been truncated.
+pub(super) fn audit_response(
+    data: &[u8],
+    fields: &mut crate::audit::DnsQueryFields,
+    include_ips: bool,
+) {
+    use domain::rdata::{A, Aaaa};
+    use std::net::IpAddr;
+    let Ok(message) = Message::from_slice(data) else {
+        return;
+    };
+    fields.rcode = Some(message.opt_rcode().to_string());
+    fields.answer_count = Some(message.header_counts().ancount());
+    fields.truncated = Some(message.header().tc());
+    if !include_ips {
+        return;
+    }
+    let mut ips = Vec::new();
+    let mut omitted = false;
+    if let Ok(answers) = message.answer() {
+        for rr in answers.flatten() {
+            let ip = match rr.rtype() {
+                Rtype::A => rr
+                    .into_record::<A>()
+                    .ok()
+                    .flatten()
+                    .map(|r| IpAddr::V4(r.data().addr())),
+                Rtype::AAAA => rr
+                    .into_record::<Aaaa>()
+                    .ok()
+                    .flatten()
+                    .map(|r| IpAddr::V6(r.data().addr())),
+                _ => None,
+            };
+            if let Some(ip) = ip {
+                if ips.len() == 8 {
+                    omitted = true;
+                    break;
+                }
+                ips.push(ip);
+            }
+        }
+    }
+    fields.answer_ips = Some(ips);
+    fields.answer_ips_omitted = Some(omitted);
+}
+
 pub enum Reject {
     Drop,
     Reply(Vec<u8>, &'static str),

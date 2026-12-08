@@ -48,9 +48,25 @@ impl Default for AdminConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DnsAuditConfig {
+    pub enabled: bool,
+    pub include_answer_ips: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpAuditConfig {
+    pub enabled: bool,
+    pub include_path: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuditConfig {
+    pub dns: DnsAuditConfig,
+    pub http: HttpAuditConfig,
     pub enabled: bool,
     pub path: Option<PathBuf>,
     pub max_size_mb: u64,
@@ -64,6 +80,8 @@ impl Default for AuditConfig {
         Self {
             enabled: false,
             path: None,
+            dns: Default::default(),
+            http: Default::default(),
             max_size_mb: 100,
             max_backups: 5,
             buffer_size: 4096,

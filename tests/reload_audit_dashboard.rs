@@ -1142,3 +1142,70 @@ listen = "127.0.0.1:0"
     srv1.shutdown().await;
     srv2.shutdown().await;
 }
+
+#[tokio::test]
+async fn http_request_audit_filters_before_limiting_and_matches_jsonl() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("client.jsonl");
+    let cfg = format!(
+        r#"
+[admin]
+listen = "127.0.0.1:0"
+[audit]
+enabled = true
+path = "{}"
+[audit.http]
+enabled = true
+[[inbounds]]
+name = "proxy"
+mode = "http"
+listen = "127.0.0.1:0"
+[[upstreams]]
+name = "offline"
+protocol = "http1"
+address = "127.0.0.1:1"
+"#,
+        log.display()
+    );
+    let client = ClientRuntime::start(ClientConfig::parse_and_resolve(&cfg, dir.path()).unwrap())
+        .await
+        .unwrap();
+    let (status, _) = http_request(
+        client.bound_inbounds[0].1,
+        "GET",
+        "/local?private=1",
+        Some("hidden-token"),
+    )
+    .await;
+    assert_eq!(status, 400);
+    client.audit.record(http_connect::audit::AuditEvent::new(
+        "client",
+        "test_marker",
+        "ok",
+    ));
+    let (code, body) = http_request(
+        client.admin_addr.unwrap(),
+        "GET",
+        "/api/audit/recent?event=http_request&limit=1",
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let records: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(records.len(), 1);
+    let request = &records[0];
+    assert_eq!(request["status_code"], 400);
+    assert_eq!(request["status_source"], "proxy");
+    assert_eq!(request["reason"], "invalid_request");
+    assert!(request["request_id"].is_u64() && request.get("path").is_none());
+    client.shutdown().await;
+    let jsonl = std::fs::read_to_string(log).unwrap();
+    assert!(!jsonl.contains("hidden-token") && !jsonl.contains("private=1"));
+    let saved: Vec<serde_json::Value> = jsonl
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(&saved[0], request);
+    assert_eq!(saved[1]["event"], "test_marker");
+    assert!(saved[1].get("request_id").is_none());
+}

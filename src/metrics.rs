@@ -88,6 +88,7 @@ pub struct Metrics {
     pub dns_inflight: Gauge,
     pub dns_duration: Histogram,
     pub dns_truncated: Counter,
+    pub http_parse_errors: Counter,
     pub connections_active: Family<ActiveConnLabels, Gauge>,
     pub connections_total: Family<TotalConnLabels, Counter>,
     pub connection_duration_seconds: Family<DurationLabels, Histogram>,
@@ -104,6 +105,8 @@ pub struct Metrics {
     pub upstreams_last_reload_timestamp_seconds: Gauge,
     pub audit_events_total: Family<EventLabels, Counter>,
     pub audit_dropped_total: Counter,
+    pub audit_write_errors: Counter,
+    pub dns_dropped: Family<DnsLabels, Counter>,
     tracked_health_labels: std::sync::Mutex<std::collections::HashSet<UpstreamOnlyLabels>>,
     tracked_pool_labels: std::sync::Mutex<std::collections::HashSet<UpstreamProtoLabels>>,
 }
@@ -233,6 +236,25 @@ impl Metrics {
             audit_dropped_total.clone(),
         );
 
+        let http_parse_errors = Counter::default();
+        registry.register(
+            "http_connect_http_proxy_parse_errors",
+            "Invalid HTTP messages rejected before dispatch",
+            http_parse_errors.clone(),
+        );
+
+        let audit_write_errors = Counter::default();
+        registry.register(
+            "http_connect_audit_write_errors",
+            "Audit events that could not be written to disk",
+            audit_write_errors.clone(),
+        );
+        let dns_dropped = Family::default();
+        registry.register(
+            "http_connect_dns_dropped",
+            "DNS inputs discarded before query processing",
+            dns_dropped.clone(),
+        );
         let dns_queries = Family::default();
         let dns_inflight = Gauge::default();
         let dns_duration = Histogram::new(exponential_buckets(0.001, 2.0, 16));
@@ -264,6 +286,7 @@ impl Metrics {
             dns_inflight,
             dns_duration,
             dns_truncated,
+            http_parse_errors,
             connections_active,
             connections_total,
             connection_duration_seconds,
@@ -280,6 +303,8 @@ impl Metrics {
             upstreams_last_reload_timestamp_seconds,
             audit_events_total,
             audit_dropped_total,
+            audit_write_errors,
+            dns_dropped,
             tracked_health_labels: std::sync::Mutex::new(std::collections::HashSet::new()),
             tracked_pool_labels: std::sync::Mutex::new(std::collections::HashSet::new()),
         })

@@ -18,8 +18,8 @@ use crate::client::sniff::sniff_stream;
 use crate::client::upstream::{ConnectedTunnel, UpstreamManager};
 use crate::error::{Error, Result};
 use crate::metrics::{
-    ActiveConnLabels, BytesLabels, DurationLabels, EventLabels, Metrics, ResultLabels,
-    TotalConnLabels, UpstreamOnlyLabels, UpstreamProtoLabels,
+    ActiveConnLabels, BytesLabels, DurationLabels, Metrics, ResultLabels, TotalConnLabels,
+    UpstreamOnlyLabels, UpstreamProtoLabels,
 };
 use crate::protocol::BoxTunnelStream;
 use crate::relay::{RelayCounters, RelayOptions, relay_bidirectional};
@@ -57,22 +57,7 @@ impl ClientRuntime {
         crate::common_config::init_crypto_provider();
 
         let metrics = Metrics::new();
-        let m_emit = metrics.clone();
-        let m_drop = metrics.clone();
-        let audit = AuditLogger::new(
-            &cfg.main.audit,
-            Some(Arc::new(move |ev: &str| {
-                m_emit
-                    .audit_events_total
-                    .get_or_create(&EventLabels {
-                        event: ev.to_string(),
-                    })
-                    .inc();
-            })),
-            Some(Arc::new(move || {
-                m_drop.audit_dropped_total.inc();
-            })),
-        )?;
+        let audit = AuditLogger::for_runtime(&cfg.main.audit, &metrics)?;
 
         let registry = Arc::new(ConnRegistry::new());
         let initial_upstreams = cfg.upstreams.clone();
@@ -123,9 +108,15 @@ impl ClientRuntime {
         }
 
         let dns_listener = match &cfg.main.dns {
-            Some(config) => {
-                Some(dns::Listener::bind(config.clone(), reloader.clone(), metrics.clone()).await?)
-            }
+            Some(config) => Some(
+                dns::Listener::bind(
+                    config.clone(),
+                    reloader.clone(),
+                    metrics.clone(),
+                    audit.clone(),
+                )
+                .await?,
+            ),
             None => None,
         };
         let dns_addr = dns_listener.as_ref().map(|listener| listener.addr);
@@ -203,6 +194,7 @@ impl ClientRuntime {
                                     }
                                     InboundConnection::Http(stream, peer_addr) => {
                                         let flow = ClientFlow {
+                                            request_id: None,
                                             inbound: in_cfg,
                                             peer_addr,
                                             orig_dst: None,
@@ -277,6 +269,7 @@ impl ClientRuntime {
             self.conn_tracker.wait().await;
         })
         .await;
+        self.audit.drain(grace).await;
         if let Some(mut guard) = self.iptables_guard.take() {
             guard.cleanup();
         }
@@ -316,6 +309,7 @@ pub async fn handle_client_stream<S>(
     let sniffed_host = sniff_outcome.host().map(|s| s.to_string());
 
     let flow = ClientFlow {
+        request_id: None,
         inbound,
         peer_addr,
         orig_dst: Some(orig_dst),
@@ -336,6 +330,7 @@ pub async fn handle_client_stream<S>(
 
 #[derive(Clone)]
 struct ClientFlow {
+    request_id: Option<u64>,
     inbound: InboundConfig,
     peer_addr: SocketAddr,
     orig_dst: Option<SocketAddr>,
@@ -375,6 +370,7 @@ impl ClientFlow {
                     .inc();
 
                 let mut ev = AuditEvent::new("client", "connect_failed", "upstream_error");
+                ev.request_id = self.request_id;
                 ev.inbound = Some(self.inbound.name.clone());
                 ev.mode = Some(self.inbound.mode.as_str().into());
                 ev.client_addr = Some(self.peer_addr.to_string());
@@ -542,6 +538,7 @@ impl ClientFlow {
             .observe(duration_ms as f64 / 1000.0);
 
         let mut ev = AuditEvent::new("client", event_name, status_str);
+        ev.request_id = self.request_id;
         ev.conn_id = Some(conn_id);
         ev.inbound = Some(self.inbound.name.clone());
         ev.mode = Some(self.inbound.mode.as_str().into());

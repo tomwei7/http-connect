@@ -134,6 +134,28 @@ dig @127.0.0.1 -p 1053 example.org AAAA +tcp
 - Reloading the external upstreams file switches new queries to the new proxies and lets current queries finish. Restart the client after changing `[dns]`. Query metrics are available at the existing admin `/metrics` endpoint.
 - To use an OS nameserver that expects port 53, listen on an available local port 53 or point the existing DNS service at port 1053. If the OS resolves names through this listener, configure the CONNECT proxy address as an IP with the appropriate proxy `tls.sni`, or supply a static host mapping for that proxy.
 
+### Audit DNS queries and HTTP proxy requests
+
+Enable either event type in the client configuration. Both default to off. The dashboard retains recent events in memory. Set `audit.enabled` and `audit.path` to also write them to the rotating JSONL file.
+
+```toml
+[audit]
+enabled = true
+path = "./logs/client-audit.jsonl"
+
+[audit.dns]
+enabled = true
+include_answer_ips = false
+
+[audit.http]
+enabled = true
+include_path = false
+```
+
+- Each identifiable DNS question produces one `dns_query` event, including queries that share a resolver connection. The event includes the client, name, type, inbound transport, resolver, selected upstream when known, response code, answer count and truncation flag. The `reason` distinguishes a local timeout from a resolver returning SERVFAIL. A delivery value of `sent` means the local socket accepted the reply. Enabling `include_answer_ips` adds up to eight A/AAAA addresses from the final Answer section, with `answer_ips_omitted` indicating further addresses.
+- Each parsed HTTP proxy request produces one `http_request` event. The method, target, final status code, status source (`origin` or `proxy`) and time to the response headers describe the request. CONNECT records the tunnel handshake. Use `request_id` to find the associated connection event for the byte counts, lifetime and transfer outcome. A request cancelled before headers has no status code. Enabling `include_path` logs the URL path only. Query strings, headers and payloads are excluded.
+- Filter the dashboard by event type or request `/api/audit/recent?event=dns_query&limit=50` on the admin listener. The filter applies before the limit. The metrics `http_connect_audit_dropped_total` and `http_connect_audit_write_errors_total` report queue drops and failed file writes separately.
+
 ### Hot Reload External Upstreams
 ```bash
 # Trigger via SIGHUP
