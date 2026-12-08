@@ -345,6 +345,15 @@ impl UpstreamManager {
     /// Selects an upstream according to the configured strategy and establishes a CONNECT
     /// tunnel to `target`, retrying across other upstreams on failure up to `routing.max_retries`.
     pub async fn connect(&self, target: &TargetAddr) -> Result<ConnectedTunnel> {
+        self.connect_with_deadline(target, None).await
+    }
+
+    /// A caller with an end-to-end deadline must leave time for remaining proxy candidates.
+    pub(crate) async fn connect_with_deadline(
+        &self,
+        target: &TargetAddr,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ConnectedTunnel> {
         let metas: Vec<CandidateMeta> = self
             .upstreams
             .iter()
@@ -361,13 +370,31 @@ impl UpstreamManager {
             .balancer
             .ordered_candidates(self.routing.strategy, &metas);
 
-        let max_attempts = (1 + self.routing.max_retries).min(order.len());
+        let max_attempts = self.routing.max_retries.saturating_add(1).min(order.len());
         let mut last_err: Option<Error> = None;
 
         for (attempt, &idx) in order.iter().take(max_attempts).enumerate() {
             let u = &self.upstreams[idx];
             let start = Instant::now();
-            match u.connect(target).await {
+            let connection = if let Some(deadline) = deadline {
+                let now = tokio::time::Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    break;
+                }
+                let candidates = u32::try_from(max_attempts - attempt).unwrap_or(u32::MAX);
+                let attempt_deadline = now + remaining / candidates;
+                tokio::time::timeout_at(attempt_deadline, u.connect(target))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(Error::Timeout(
+                            "proxy CONNECT exceeded its query budget".into(),
+                        ))
+                    })
+            } else {
+                u.connect(target).await
+            };
+            match connection {
                 Ok((stream, protocol)) => {
                     let connect_ms = start.elapsed().as_millis() as u64;
                     u.record_success(connect_ms);

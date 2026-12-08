@@ -119,7 +119,7 @@ timeout = "5s"
 max_inflight = 128
 ```
 
-Replace the example URL with your resolver. Use `https://host/path` for DNS over HTTPS (HTTP/2 POST) or `tcp://host:53` for a TCP resolver reachable from the proxy. Both use the configured CONNECT proxy, its credentials and routing policy. The proxy's destination ACL must permit the resolver's address and port. For DoH, the client verifies the resolver's TLS certificate inside the tunnel. Set `dns.ca_cert` for a private CA. With DNS/TCP, the proxy-to-resolver leg is plaintext.
+Replace the example URL with your resolver. Use `https://host/path` for DNS over HTTPS (HTTP/2 POST) or `tcp://host:53` for a TCP resolver reachable from the proxy. Both use the configured CONNECT proxy, its credentials and routing policy. The proxy's destination ACL must permit the resolver's address and port. For an absolute resolver name such as `dns.example.net.`, the CONNECT target keeps the trailing dot and TLS uses `dns.example.net` for certificate verification. For DoH, the client verifies the resolver's TLS certificate inside the tunnel. Set `dns.ca_cert` for a private CA. With DNS/TCP, the proxy-to-resolver leg is plaintext.
 
 ```sh
 hc-client --config client.toml
@@ -129,8 +129,8 @@ dig @127.0.0.1 -p 1053 example.org AAAA +tcp
 ```
 
 - The default listen address is `127.0.0.1:1053`. To serve a LAN, bind its address and set `allow_clients = ["192.168.20.0/24"]` to the intended source networks. Both transports enforce the list.
-- UDP replies respect the client's EDNS size (512 bytes without EDNS, up to 1232 with EDNS). Clients can retry truncated answers over TCP on the same port.
-- Each standard, single-question query shares one deadline across proxy selection, pool wait and resolver I/O. Exhausted capacity and transport failures yield `SERVFAIL`. Resolver replies, including `NXDOMAIN`, retain their DNS semantics.
+- UDP replies respect the client's EDNS size (512 bytes without EDNS, up to 1232 with EDNS). When a delegation and its glue records do not fit, the reply sets the truncation flag and preserves a matching EDNS Cookie. Clients can retry over TCP on the same port to retrieve the full answer.
+- Each standard, single-question query shares one deadline across proxy selection, pool wait and resolver I/O. When several proxies are eligible, a slow connection attempt leaves time for the next proxy. Exhausted capacity and transport failures yield `SERVFAIL`. Resolver replies, including `NXDOMAIN`, retain their DNS semantics.
 - Reloading the external upstreams file switches new queries to the new proxies and lets current queries finish. Restart the client after changing `[dns]`. Query metrics are available at the existing admin `/metrics` endpoint.
 - To use an OS nameserver that expects port 53, listen on an available local port 53 or point the existing DNS service at port 1053. If the OS resolves names through this listener, configure the CONNECT proxy address as an IP with the appropriate proxy `tls.sni`, or supply a static host mapping for that proxy.
 

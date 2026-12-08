@@ -1,15 +1,15 @@
 use super::config::{DnsConfig, Endpoint};
+use super::wire::Packet;
 use super::wire::{MAX_MESSAGE, Request, read_frame, write_frame};
 use crate::client::reload::Generation;
 use crate::client::upstream::{ConnectedTunnel, UpstreamManager};
 use crate::common_config::ClientTlsConfig;
 use crate::error::Result;
 use crate::transport::tls::build_client_tls_config;
+use crate::transport::tls::tls_server_name;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use h2::client::SendRequest;
-use hickory_proto::op::Message;
-use rustls::pki_types::ServerName;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -21,7 +21,7 @@ const DNS_MEDIA: &str = "application/dns-message";
 
 pub(super) struct Answer {
     pub bytes: Vec<u8>,
-    pub message: Message,
+    pub message: Packet,
     pub age: u32,
 }
 
@@ -31,6 +31,7 @@ pub(super) struct Resolver {
     endpoint: Endpoint,
     tls: Option<Arc<rustls::ClientConfig>>,
     pool_limit: usize,
+    timeout: Duration,
 }
 
 pub(crate) struct DnsPool {
@@ -87,6 +88,7 @@ impl Resolver {
             endpoint,
             tls,
             pool_limit: cfg.max_inflight.min(8),
+            timeout: cfg.timeout,
         })
     }
 
@@ -103,6 +105,7 @@ impl Resolver {
         generation: &Generation,
         request: &Request,
         bytes: Vec<u8>,
+        deadline: Instant,
     ) -> Exchange<Answer> {
         let manager = &generation.manager;
         let pool = generation.dns_pool.get_or_init(|| DnsPool {
@@ -111,8 +114,8 @@ impl Resolver {
             doh: AsyncMutex::new(None),
         });
         match &self.endpoint.https_uri {
-            Some(uri) => self.doh(pool, manager, uri, request, bytes).await,
-            None => self.tcp(pool, manager, request, &bytes).await,
+            Some(uri) => self.doh(pool, manager, uri, request, bytes, deadline).await,
+            None => self.tcp(pool, manager, request, &bytes, deadline).await,
         }
     }
 
@@ -122,6 +125,7 @@ impl Resolver {
         manager: &UpstreamManager,
         req: &Request,
         data: &[u8],
+        deadline: Instant,
     ) -> Exchange<Answer> {
         let _slot = pool.tcp_slots.acquire().await.map_err(|_| "closed")?;
         let idle = {
@@ -135,7 +139,7 @@ impl Resolver {
         let mut conn = match idle {
             Some(conn) => conn,
             None => manager
-                .connect(&self.endpoint.target)
+                .connect_with_deadline(&self.endpoint.target, Some(deadline))
                 .await
                 .map_err(|_| "connect")?,
         };
@@ -143,7 +147,7 @@ impl Resolver {
             .await
             .map_err(|_| "io")?;
         let bytes = read_frame(&mut conn.stream).await.map_err(|_| "io")?;
-        let message = req.validate(&bytes, req.id).ok_or("invalid_response")?;
+        let message = req.validate(&bytes, req.id, 0).ok_or("invalid_response")?;
         pool.tcp_idle.lock().unwrap().push((Instant::now(), conn));
         Ok(Answer {
             bytes,
@@ -152,12 +156,16 @@ impl Resolver {
         })
     }
 
-    async fn new_session(&self, manager: &UpstreamManager) -> Exchange<Arc<Session>> {
+    async fn new_session(
+        &self,
+        manager: &UpstreamManager,
+        deadline: Instant,
+    ) -> Exchange<Arc<Session>> {
         let tunnel = manager
-            .connect(&self.endpoint.target)
+            .connect_with_deadline(&self.endpoint.target, Some(deadline))
             .await
             .map_err(|_| "connect")?;
-        let name = ServerName::try_from(self.endpoint.target.host_str()).map_err(|_| "tls")?;
+        let name = tls_server_name(&self.endpoint.target.host_str()).map_err(|_| "tls")?;
         let tls = tokio_rustls::TlsConnector::from(self.tls.clone().expect("DoH TLS config"))
             .connect(name, tunnel.stream)
             .await
@@ -165,27 +173,51 @@ impl Resolver {
         if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
             return Err("alpn");
         }
-        let (sender, conn) = h2::client::Builder::new()
+        let (sender, mut conn) = h2::client::Builder::new()
             .enable_push(false)
             .max_header_list_size(16 * 1024)
             .handshake(tls)
             .await
             .map_err(|_| "http2")?;
+        // The h2 handshake sends our preface. Drive a PING round trip before publishing
+        // the session so a peer stalled before SETTINGS cannot poison the pool.
+        let mut pings = conn.ping_pong().ok_or("http2")?;
+        tokio::select! {
+            pong = pings.ping(h2::Ping::opaque()) => pong.map_err(|_| "http2")?,
+            _ = &mut conn => return Err("http2"),
+        };
+        let probe_timeout = self.timeout;
         let driver = tokio::spawn(async move {
             let _guard = tunnel._guard;
-            let _ = conn.await;
+            let probe = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    if !matches!(
+                        tokio::time::timeout(probe_timeout, pings.ping(h2::Ping::opaque())).await,
+                        Ok(Ok(_))
+                    ) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! { _ = conn => {}, _ = probe => {} }
         });
         Ok(Arc::new(Session { sender, driver }))
     }
 
-    async fn session(&self, pool: &DnsPool, manager: &UpstreamManager) -> Exchange<Arc<Session>> {
+    async fn session(
+        &self,
+        pool: &DnsPool,
+        manager: &UpstreamManager,
+        deadline: Instant,
+    ) -> Exchange<Arc<Session>> {
         let mut slot = pool.doh.lock().await;
         if let Some(session) = slot.as_ref()
             && !session.driver.is_finished()
         {
             return Ok(session.clone());
         }
-        let session = self.new_session(manager).await?;
+        let session = self.new_session(manager, deadline).await?;
         *slot = Some(session.clone());
         Ok(session)
     }
@@ -197,8 +229,9 @@ impl Resolver {
         uri: &http::Uri,
         req: &Request,
         mut bytes: Vec<u8>,
+        deadline: Instant,
     ) -> Exchange<Answer> {
-        let mut session = self.session(pool, manager).await?;
+        let mut session = self.session(pool, manager, deadline).await?;
         let mut sender = match session.sender.clone().ready().await {
             Ok(sender) => sender,
             Err(_) => {
@@ -208,7 +241,7 @@ impl Resolver {
                     *slot = None;
                 }
                 drop(slot);
-                session = self.session(pool, manager).await?;
+                session = self.session(pool, manager, deadline).await?;
                 session.sender.clone().ready().await.map_err(|_| "http2")?
             }
         };
@@ -257,7 +290,7 @@ impl Resolver {
                 .release_capacity(chunk.len())
                 .map_err(|_| "http2")?;
         }
-        let message = req.validate(&bytes, 0).ok_or("invalid_response")?;
+        let message = req.validate(&bytes, 0, age).ok_or("invalid_response")?;
         Ok(Answer {
             bytes,
             message,
