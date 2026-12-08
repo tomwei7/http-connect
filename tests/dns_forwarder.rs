@@ -135,7 +135,17 @@ impl Observed {
         }
         msg.metadata.message_type = MessageType::Response;
         msg.metadata.recursion_available = true;
-        if name == "missing.test." {
+        if name == "servfail.test." {
+            msg.metadata.response_code = ResponseCode::ServFail;
+        } else if name == "many.test." {
+            for i in 1..=9 {
+                msg.add_answer(Record::from_rdata(
+                    question.name.clone(),
+                    60,
+                    RData::A(A::new(192, 0, 2, i)),
+                ));
+            }
+        } else if name == "missing.test." {
             msg.metadata.response_code = ResponseCode::NXDomain;
         } else {
             let data = match question.query_type {
@@ -286,7 +296,13 @@ async fn tcp_resolver_truncation_reuse_and_failures() {
     let proxy = proxy().await;
     let (resolver, seen) = tcp_resolver().await;
     let cfg = upstream(&proxy);
-    let client = client(&cfg, &resolver, "", Path::new(".")).await;
+    let client = client(
+        &cfg,
+        &resolver,
+        "[audit.dns]\nenabled=true\ninclude_answer_ips=true",
+        Path::new("."),
+    )
+    .await;
     let addr = client.dns_addr.unwrap();
     let a = udp(addr, ask("a.test.", RecordType::A)).await;
     assert_eq!(a.answers[0].ttl, 60);
@@ -312,6 +328,47 @@ async fn tcp_resolver_truncation_reuse_and_failures() {
     let full = tcp(addr, &large).await;
     assert!(!full.metadata.truncation && full.to_vec().unwrap().len() > 1232);
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
+    let events = client.audit.recent_filtered(10, Some("dns_query"));
+    assert_eq!(events.len(), 5);
+    let recent = events
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        recent
+            .iter()
+            .all(|e| e["upstream"] == "test" && e["delivery"] == "sent")
+    );
+    assert_eq!(recent[4]["answer_ips"], serde_json::json!(["192.0.2.1"]));
+    assert_eq!(recent[3]["rcode"], "NXDOMAIN");
+    assert_eq!(recent[4]["qname"], "a.test.");
+    assert_eq!(recent[4]["qtype"], "A");
+    assert_eq!(recent[1]["transport"], "udp");
+    assert_eq!(recent[1]["truncated"], true);
+    assert_eq!(recent[1]["answer_count"], 0);
+    assert_eq!(recent[0]["transport"], "tcp");
+    assert_eq!(recent[0]["truncated"], false);
+    assert_eq!(recent[0]["answer_count"], 1);
+    let many = tcp(addr, &ask("many.test.", RecordType::A)).await;
+    assert_eq!(many.answers.len(), 9);
+    let e = client
+        .audit
+        .recent_filtered(1, Some("dns_query"))
+        .pop()
+        .unwrap();
+    let fields = e.dns.unwrap();
+    assert_eq!(fields.answer_ips.unwrap().len(), 8);
+    assert_eq!(fields.answer_ips_omitted, Some(true));
+    assert_eq!(fields.answer_count, Some(9));
+    let bad = udp(addr, ask("servfail.test.", RecordType::A)).await;
+    assert_eq!(bad.metadata.response_code, ResponseCode::ServFail);
+    let e = client
+        .audit
+        .recent_filtered(1, Some("dns_query"))
+        .pop()
+        .unwrap();
+    assert_eq!(e.reason, Some("resolver_servfail"));
+    assert_eq!(e.dns.unwrap().rcode.as_deref(), Some("SERVFAIL"));
     for name in ["mismatch.test.", "eof.test."] {
         assert_eq!(
             udp(addr, ask(name, RecordType::A))
@@ -349,6 +406,12 @@ async fn tcp_resolver_truncation_reuse_and_failures() {
         ResponseCode::ServFail
     );
     assert_eq!(seen.queries.load(Ordering::SeqCst), before);
+    assert!(
+        denied
+            .audit
+            .recent_filtered(10, Some("dns_query"))
+            .is_empty()
+    );
     denied.shutdown().await;
     proxy.shutdown().await;
 }
@@ -359,7 +422,13 @@ async fn doh_multiplexing_age_and_protocol_errors() {
     let pki = TestPki::generate();
     let (endpoint, seen) = doh_resolver(&pki, "127.0.0.1:0").await;
     let cfg = upstream(&proxy);
-    let client = client(&cfg, &endpoint, "ca_cert = 'ca.pem'", pki._dir.path()).await;
+    let client = client(
+        &cfg,
+        &endpoint,
+        "ca_cert = 'ca.pem'\n[audit.dns]\nenabled=true",
+        pki._dir.path(),
+    )
+    .await;
     let addr = client.dns_addr.unwrap();
     let wait = tokio::spawn(udp(addr, ask("wait.test.", RecordType::A)));
     timeout(Duration::from_secs(4), seen.entered.notified())
@@ -399,6 +468,17 @@ async fn doh_multiplexing_age_and_protocol_errors() {
         ResponseCode::NXDomain
     );
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
+    let events = client.audit.recent_filtered(100, Some("dns_query"));
+    assert_eq!(events.len(), 7);
+    assert!(events.iter().all(|e| e.upstream.as_deref() == Some("test")));
+    let records = serde_json::to_value(events).unwrap();
+    assert!(
+        records
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["resolver_transport"] == "doh" && e.get("answer_ips").is_none())
+    );
     client.shutdown().await;
     let untrusted = self::client(&cfg, &endpoint, "", Path::new(".")).await;
     assert_eq!(
@@ -498,7 +578,7 @@ async fn overload_timeout_and_late_answer() {
     let client = client(
         &upstream(&proxy),
         &endpoint,
-        "timeout = '700ms'\nmax_inflight = 1",
+        "timeout = '700ms'\nmax_inflight = 1\n[audit.dns]\nenabled = true",
         Path::new("."),
     )
     .await;
@@ -529,6 +609,13 @@ async fn overload_timeout_and_late_answer() {
     let metrics = client.metrics.encode_openmetrics();
     assert!(metrics.contains("result=\"overload\"") && metrics.contains("result=\"timeout\""));
     assert_eq!(client.metrics.dns_inflight.get(), 0);
+    let events = client.audit.recent_filtered(10, Some("dns_query"));
+    for reason in ["timeout", "overload"] {
+        let e = events.iter().find(|e| e.reason == Some(reason)).unwrap();
+        let details = e.dns.as_ref().unwrap();
+        assert_eq!(details.rcode.as_deref(), Some("SERVFAIL"));
+        assert_eq!(details.delivery, "sent");
+    }
     client.shutdown().await;
     proxy.shutdown().await;
 }
@@ -812,4 +899,44 @@ protocol = "http1"
     connections.await.unwrap();
     seen.resume.notify_one();
     client.shutdown().await;
+}
+
+#[tokio::test]
+async fn dns_audit_tracks_failed_client_write() {
+    let proxy = proxy().await;
+    let (resolver, seen) = tcp_resolver().await;
+    let client = client(
+        &upstream(&proxy),
+        &resolver,
+        "[audit.dns]\nenabled=true",
+        Path::new("."),
+    )
+    .await;
+    let mut stream = TcpStream::connect(client.dns_addr.unwrap()).await.unwrap();
+    let bytes = ask("wait.test.", RecordType::A).to_vec().unwrap();
+    stream.write_u16(bytes.len() as u16).await.unwrap();
+    stream.write_all(&bytes).await.unwrap();
+    timeout(Duration::from_secs(3), seen.entered.notified())
+        .await
+        .unwrap();
+    socket2::SockRef::from(&stream)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(stream);
+    seen.resume.notify_one();
+    let event = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(event) = client.audit.recent_filtered(1, Some("dns_query")).pop() {
+                break event;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let fields = event.dns.unwrap();
+    assert_eq!(fields.delivery, "write_failed");
+    assert_eq!(fields.rcode.as_deref(), Some("NOERROR"));
+    client.shutdown().await;
+    proxy.shutdown().await;
 }

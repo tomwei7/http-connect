@@ -18,6 +18,8 @@ impl Fixture {
             r#"
 [admin]
 enabled = false
+[audit.http]
+enabled = true
 [relay]
 idle_timeout = "{idle}"
 [[inbounds]]
@@ -104,7 +106,19 @@ async fn idle_during_close_delimited_body_aborts_chunked_response() {
         .unwrap()
         .unwrap();
     assert_eq!(wire, b"5\r\nfirst\r\n"); // No terminating zero chunk.
+    let audit = fixture.client.audit.clone();
     fixture.client.shutdown().await;
+    let requests = audit.recent_filtered(10, Some("http_request"));
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.status_code, Some(200));
+    assert!(request.http.as_ref().unwrap().path.is_none());
+    let connections = audit.recent_filtered(10, Some("connection_closed"));
+    assert!(
+        connections
+            .iter()
+            .any(|c| c.request_id == request.request_id && c.status == "timeout")
+    );
 }
 
 #[tokio::test]
@@ -199,4 +213,35 @@ async fn client_reset_releases_pending_and_streaming_requests_without_idle_timer
         .expect("stale dashboard entry");
     }
     fixture.client.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_404_and_local_parse_error_have_distinct_audit_outcomes() {
+    let fixture = Fixture::new("3s").await;
+    let (mut downstream, mut origin) = fixture.request().await;
+    origin
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    downstream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 404"));
+    let mut invalid = TcpStream::connect(fixture.addr).await.unwrap();
+    invalid
+        .write_all(b"bad request line\r\n\r\n")
+        .await
+        .unwrap();
+    let mut rejected = Vec::new();
+    invalid.read_to_end(&mut rejected).await.unwrap();
+    let audit = fixture.client.audit.clone();
+    let metrics = fixture.client.metrics.clone();
+    fixture.client.shutdown().await;
+    let records = audit.recent_filtered(10, Some("http_request"));
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status_code, Some(404));
+    assert_eq!(
+        records[0].http.as_ref().unwrap().status_source,
+        Some("origin")
+    );
+    assert_eq!(metrics.http_parse_errors.get(), 1);
 }

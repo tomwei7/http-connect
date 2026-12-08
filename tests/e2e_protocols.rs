@@ -726,6 +726,9 @@ password = "{password}"
     configure("invalid");
     let cfg = r#"
 upstreams_file = "upstreams.toml"
+[audit.http]
+enabled = true
+include_path = true
 [reload]
 watch_file = false
 [admin]
@@ -815,6 +818,36 @@ listen = "127.0.0.1:0"
             assert_eq!(to_bytes(Body::new(response.into_body()), 8).await.unwrap(), n.to_string());
         }
     }).await.expect("HTTP proxy requests timed out");
+    let audit = client.audit.clone();
     client.shutdown().await;
+    let requests = audit.recent_filtered(10, Some("http_request"));
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        assert!(request.request_id.is_some());
+        assert!(
+            audit
+                .recent(30)
+                .iter()
+                .any(|e| e.event != "http_request" && e.request_id == request.request_id)
+        );
+        let fields = request.http.as_ref().unwrap();
+        match fields.method.as_str() {
+            "POST" => {
+                assert_eq!(request.status_code, Some(200));
+                assert_eq!(fields.status_source, Some("origin"));
+                assert_eq!(fields.path.as_deref(), Some("/path"));
+            }
+            "CONNECT" => {
+                assert!(matches!(request.status_code, Some(502 | 200)));
+                assert_eq!(fields.status_source, Some("proxy"));
+                assert!(fields.path.is_none());
+            }
+            _ => panic!("unexpected audited method"),
+        }
+    }
+    let logged = serde_json::to_string(&requests).unwrap();
+    for secret in ["q=1", "Bearer origin", "Basic unused"] {
+        assert!(!logged.contains(secret));
+    }
     server.shutdown().await;
 }

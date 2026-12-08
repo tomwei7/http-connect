@@ -8,9 +8,7 @@ pub mod h3;
 use crate::admin::{AdminState, spawn_admin_server};
 use crate::audit::{AuditEvent, AuditLogger};
 use crate::error::{Error, Result};
-use crate::metrics::{
-    ActiveConnLabels, BytesLabels, DurationLabels, EventLabels, Metrics, TotalConnLabels,
-};
+use crate::metrics::{ActiveConnLabels, BytesLabels, DurationLabels, Metrics, TotalConnLabels};
 use crate::relay::RelayCounters;
 use crate::server::auth::{ProxyAuthorizer, TargetAcl};
 use crate::server::config::{ServerConfig, ServerListenerConfig, ServerProtocol};
@@ -196,22 +194,7 @@ impl ServerRuntime {
         cfg.validate()?;
 
         let metrics = Metrics::new();
-        let m_emit = metrics.clone();
-        let m_drop = metrics.clone();
-        let audit = AuditLogger::new(
-            &cfg.audit,
-            Some(Arc::new(move |ev: &str| {
-                m_emit
-                    .audit_events_total
-                    .get_or_create(&EventLabels {
-                        event: ev.to_string(),
-                    })
-                    .inc();
-            })),
-            Some(Arc::new(move || {
-                m_drop.audit_dropped_total.inc();
-            })),
-        )?;
+        let audit = AuditLogger::for_runtime(&cfg.audit, &metrics)?;
 
         let registry = Arc::new(ConnRegistry::new());
         let cancel = CancellationToken::new();
@@ -314,6 +297,7 @@ impl ServerRuntime {
             self.conn_tracker.wait().await;
         })
         .await;
+        self.audit.drain(grace).await;
     }
 }
 

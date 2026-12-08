@@ -755,6 +755,13 @@
           Audit Events <span id="tab-audit-count" class="tab-count">0</span>
         </button>
       </div>
+      <select id="audit-kind" aria-label="Audit event type" class="filter-input hidden" onchange="changeAuditKind()">
+        <option value="">All events</option>
+        <option value="dns_query">DNS queries</option>
+        <option value="http_request">HTTP requests</option>
+        <option value="connection_closed">Closed connections</option>
+        <option value="connect_failed">Failed connections</option>
+      </select>
       <input
         class="filter-input"
         id="activity-filter"
@@ -929,6 +936,7 @@ function switchTab(tab) {
   document.getElementById('tab-audit').setAttribute('aria-selected', String(!isConns));
   document.getElementById('pane-conns').classList.toggle('hidden', !isConns);
   document.getElementById('pane-audit').classList.toggle('hidden', isConns);
+  document.getElementById('audit-kind').classList.toggle('hidden', isConns);
   const input = document.getElementById('activity-filter');
   input.placeholder = isConns
     ? 'Filter client, target, SNI, upstream...'
@@ -1007,7 +1015,7 @@ function applyOverview(ov) {
   document.getElementById('kpi-rx-rate').textContent = fmtRate(ov.rx_bps);
   document.getElementById('kpi-tx-total').textContent = 'total ' + fmtBytes(ov.total_tx);
   document.getElementById('kpi-rx-total').textContent = 'total ' + fmtBytes(ov.total_rx);
-  document.getElementById('kpi-audit-dropped').textContent = 'audit dropped ' + ov.audit_dropped;
+  document.getElementById('kpi-audit-dropped').textContent = 'audit dropped ' + ov.audit_dropped + ' · write errors ' + (ov.audit_write_errors || 0);
 
   const listenersText = (ov.listeners || []).join(', ') || '--';
   const listenersEl = document.getElementById('kpi-listeners');
@@ -1135,6 +1143,17 @@ function renderConnections() {
   }).join('');
 }
 
+function changeAuditKind() {
+  latestAudit = [];
+  renderAudit();
+  connectEvents();
+  refreshAll();
+}
+
+function auditFilter() {
+  return new URLSearchParams({event: document.getElementById('audit-kind').value}).toString();
+}
+
 function renderAudit() {
   document.getElementById('tab-audit-count').textContent = latestAudit.length;
   const q = activeTab === 'audit'
@@ -1147,7 +1166,17 @@ function renderAudit() {
     return;
   }
   tbody.innerHTML = filtered.slice(0, 100).map(a => {
-    const kind = a.status === 'ok' ? 'ok' : (a.status === 'terminated' ? 'warn' : 'err');
+    const target = a.qname ? [a.qtype, a.qname].join(' ') : [a.method, a.target, a.path].filter(Boolean).join(' ');
+    const status = [a.status_code, a.status_source, a.rcode, a.delivery, a.reason || a.status].filter(Boolean).join(' ');
+    const successful = a.status === 'ok' || (a.status === 'responded' &&
+      (a.status_code == null || a.status_code < 400) && (!a.rcode || ['NOERROR', 'NXDOMAIN'].includes(a.rcode)));
+    const kind = successful ? 'ok' : (a.status === 'terminated' ? 'warn' : 'err');
+    const protocol = a.transport ? a.transport + ' → ' + a.resolver_transport : a.protocol;
+    const details = a.event === 'dns_query'
+      ? [a.resolver, a.answer_count == null ? '' : 'answers: ' + a.answer_count, a.truncated ? 'TC' : '',
+         ...(a.answer_ips || []), a.answer_ips_omitted ? '…' : ''].filter(Boolean).join(' · ')
+      : (a.error || '');
+    const requestId = a.request_id == null ? '' : '<br><small>request #' + esc(a.request_id) + '</small>';
     const peerRole = a.upstream || a.username || '-';
     const txrx = (a.bytes_tx != null || a.bytes_rx != null)
       ? `${fmtBytes(a.bytes_tx || 0)} / ${fmtBytes(a.bytes_rx || 0)}`
@@ -1156,14 +1185,14 @@ function renderAudit() {
     return `
       <tr>
         <td class="mono muted">${esc(ts)}</td>
-        <td class="mono">${esc(a.event)}</td>
+        <td class="mono">${esc(a.event)}${requestId}</td>
         <td class="mono muted">${esc(a.client_addr || '-')}</td>
-        <td class="mono" title="${esc(a.error || '')}">${esc(a.target || '-')}</td>
+        <td class="mono" title="${esc(details)}">${esc(target || '-')}</td>
         <td class="mono">${esc(peerRole)}</td>
-        <td>${a.protocol ? '<span class="code-tag">' + esc(a.protocol) + '</span>' : '<span class="muted">-</span>'}</td>
+        <td>${protocol ? '<span class="code-tag">' + esc(protocol) + '</span>' : '<span class="muted">-</span>'}</td>
         <td>
           <span class="status-inline ${kind}" title="${esc(a.error || '')}">
-            <span class="status-dot ${kind}"></span>${esc(a.status)}
+            <span class="status-dot ${kind}"></span>${esc(status)}
           </span>
         </td>
         <td class="mono num">${a.duration_ms != null ? fmtDuration(a.duration_ms) : '-'}</td>
@@ -1340,17 +1369,21 @@ async function triggerReload() {
 }
 
 async function refreshAll() {
+  const filter = auditFilter();
   try {
     const [ovRes, cRes, uRes, aRes] = await Promise.all([
       apiFetch('/api/overview'),
       apiFetch('/api/connections'),
       apiFetch('/api/upstreams'),
-      apiFetch('/api/audit/recent?limit=100')
+      apiFetch('/api/audit/recent?limit=100&' + filter)
     ]);
     if (ovRes.ok) applyOverview(await ovRes.json());
     if (cRes.ok) { latestConns = await cRes.json(); renderConnections(); }
     if (uRes.ok) renderUpstreams(await uRes.json());
-    if (aRes.ok) { latestAudit = await aRes.json(); renderAudit(); }
+    if (aRes.ok) {
+      const audit = await aRes.json();
+      if (filter === auditFilter()) { latestAudit = audit; renderAudit(); }
+    }
     setStreamState('ok', authToken ? 'live (poll)' : 'live');
   } catch (e) {
     console.warn(e);
@@ -1364,7 +1397,7 @@ function connectEvents() {
     pollTimer = setInterval(refreshAll, 1500);
     return;
   }
-  const es = new EventSource('/api/events');
+  const es = new EventSource('/api/events?' + auditFilter());
   window._es = es;
   es.onopen = () => setStreamState('ok', 'live');
   es.onmessage = (ev) => {
@@ -1373,7 +1406,7 @@ function connectEvents() {
       if (snap.overview) applyOverview(snap.overview);
       if (snap.connections) { latestConns = snap.connections; renderConnections(); }
       if (snap.upstreams) renderUpstreams(snap.upstreams);
-      if (snap.audit) { latestAudit = snap.audit; renderAudit(); }
+      if (snap.audit && window._es === es) { latestAudit = snap.audit; renderAudit(); }
     } catch (_) {}
   };
   es.onerror = () => setStreamState('warn', 'reconnecting');

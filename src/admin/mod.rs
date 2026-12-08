@@ -50,6 +50,7 @@ pub struct OverviewResponse {
     pub tx_bps: u64,
     pub rx_bps: u64,
     pub audit_dropped: u64,
+    pub audit_write_errors: u64,
     pub listeners: Vec<String>,
     pub reload: Option<ReloadStatus>,
     pub rate_history: Vec<RateSample>,
@@ -65,6 +66,7 @@ struct LiveEventPayload {
 
 #[derive(Debug, Deserialize)]
 struct AuditQuery {
+    event: Option<String>,
     limit: Option<usize>,
 }
 
@@ -162,6 +164,7 @@ fn make_overview(state: &AdminState) -> OverviewResponse {
         tx_bps,
         rx_bps,
         audit_dropped: state.audit.dropped_count(),
+        audit_write_errors: state.audit.write_errors(),
         listeners: state.listeners.clone(),
         reload: state.reloader.as_ref().map(|r| r.status()),
         rate_history: state.registry.rate_history(),
@@ -261,7 +264,12 @@ async fn api_audit_recent(
         return resp;
     }
     let limit = q.limit.unwrap_or(100).min(1000);
-    Json(state.audit.recent(limit)).into_response()
+    Json(
+        state
+            .audit
+            .recent_filtered(limit, q.event.as_deref().filter(|s| !s.is_empty())),
+    )
+    .into_response()
 }
 
 async fn api_reload(State(state): State<AdminState>, headers: HeaderMap) -> Response {
@@ -292,6 +300,7 @@ async fn api_reload(State(state): State<AdminState>, headers: HeaderMap) -> Resp
 
 async fn api_events(
     State(state): State<AdminState>,
+    Query(q): Query<AuditQuery>,
     headers: HeaderMap,
 ) -> std::result::Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>, Response>
 {
@@ -307,7 +316,9 @@ async fn api_events(
                 .as_ref()
                 .map(|r| r.snapshots())
                 .unwrap_or_default(),
-            audit: state.audit.recent(50),
+            audit: state
+                .audit
+                .recent_filtered(50, q.event.as_deref().filter(|s| !s.is_empty())),
         };
         let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
         Ok(Event::default().data(data))

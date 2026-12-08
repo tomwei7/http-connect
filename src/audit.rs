@@ -1,14 +1,49 @@
-use crate::common_config::AuditConfig;
+use crate::common_config::{AuditConfig, DnsAuditConfig, HttpAuditConfig};
 use crate::error::{Error, Result};
+use crate::metrics::{EventLabels, Metrics};
 use chrono::Utc;
+use prometheus_client::metrics::counter::Counter;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsQueryFields {
+    pub transport: &'static str,
+    pub resolver: String,
+    pub resolver_transport: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qtype: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rcode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_count: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    pub delivery: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_ips: Option<Vec<IpAddr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_ips_omitted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HttpRequestFields {
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_source: Option<&'static str>,
+}
 
 /// Structured JSONL audit event. Never contains credentials or `Proxy-Authorization` values.
 #[derive(Debug, Clone, Serialize)]
@@ -18,6 +53,14 @@ pub struct AuditEvent {
     pub event: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conn_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(flatten)]
+    pub dns: Option<Box<DnsQueryFields>>,
+    #[serde(flatten)]
+    pub http: Option<Box<HttpRequestFields>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inbound: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,6 +103,10 @@ impl AuditEvent {
             role,
             event: event.into(),
             conn_id: None,
+            request_id: None,
+            reason: None,
+            dns: None,
+            http: None,
             inbound: None,
             mode: None,
             client_addr: None,
@@ -81,17 +128,55 @@ impl AuditEvent {
     }
 }
 
+/// Emits exactly once, including when an admitted request is cancelled mid-flight.
+pub(crate) struct PendingAudit {
+    logger: Arc<AuditLogger>,
+    start: Instant,
+    event: Option<Box<AuditEvent>>,
+}
+
+impl PendingAudit {
+    pub(crate) fn new(logger: &Arc<AuditLogger>, start: Instant, mut event: AuditEvent) -> Self {
+        event.reason = Some("cancelled");
+        Self {
+            logger: logger.clone(),
+            start,
+            event: Some(Box::new(event)),
+        }
+    }
+
+    pub(crate) fn event(&mut self) -> &mut AuditEvent {
+        self.event
+            .as_deref_mut()
+            .expect("event is present until drop")
+    }
+}
+
+impl Drop for PendingAudit {
+    fn drop(&mut self) {
+        if let Some(mut event) = self.event.take() {
+            event.duration_ms = Some(self.start.elapsed().as_millis() as u64);
+            self.logger.record(*event);
+        }
+    }
+}
+
 type EmitCallback = Arc<dyn Fn(&str) + Send + Sync>;
 type DropCallback = Arc<dyn Fn() + Send + Sync>;
 
 enum AuditCmd {
     Write(Box<AuditEvent>),
     Reopen,
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 /// Non-blocking asynchronous JSONL audit logger with file size rotation, `SIGHUP` reopen,
 /// and an in-memory ring buffer for the Web Dashboard.
 pub struct AuditLogger {
+    pub(crate) dns: DnsAuditConfig,
+    pub(crate) http: HttpAuditConfig,
+    request_seq: AtomicU64,
+    write_errors: Counter,
     tx: Option<mpsc::Sender<AuditCmd>>,
     recent: Arc<Mutex<VecDeque<AuditEvent>>>,
     recent_capacity: usize,
@@ -108,10 +193,39 @@ impl AuditLogger {
         on_emit: Option<EmitCallback>,
         on_drop: Option<DropCallback>,
     ) -> Result<Arc<Self>> {
+        Self::with_counters(cfg, on_emit, on_drop, Counter::default())
+    }
+
+    pub(crate) fn for_runtime(cfg: &AuditConfig, metrics: &Metrics) -> Result<Arc<Self>> {
+        let events = metrics.audit_events_total.clone();
+        let drops = metrics.audit_dropped_total.clone();
+        Self::with_counters(
+            cfg,
+            Some(Arc::new(move |event| {
+                events
+                    .get_or_create(&EventLabels {
+                        event: event.to_owned(),
+                    })
+                    .inc();
+            })),
+            Some(Arc::new(move || {
+                drops.inc();
+            })),
+            metrics.audit_write_errors.clone(),
+        )
+    }
+
+    fn with_counters(
+        cfg: &AuditConfig,
+        on_emit: Option<EmitCallback>,
+        on_drop: Option<DropCallback>,
+        write_errors: Counter,
+    ) -> Result<Arc<Self>> {
         let recent_capacity = cfg.recent_capacity.max(50);
         let recent = Arc::new(Mutex::new(VecDeque::with_capacity(recent_capacity)));
 
         let tx = if cfg.enabled {
+            let errors = write_errors.clone();
             let path = cfg.path.clone().ok_or_else(|| {
                 Error::Config("audit.enabled is true but audit.path is not set".into())
             })?;
@@ -121,38 +235,52 @@ impl AuditLogger {
             let max_backups = cfg.max_backups;
             let (tx, mut rx) = mpsc::channel::<AuditCmd>(cfg.buffer_size.max(64));
 
-            tokio::spawn(async move {
-                let mut state = FileWriterState {
-                    path,
-                    max_bytes,
-                    max_backups,
-                    writer,
-                    written_bytes: 0,
-                };
-                if let Ok(meta) = std::fs::metadata(&state.path) {
-                    state.written_bytes = meta.len();
-                }
+            std::thread::Builder::new()
+                .name("audit-writer".into())
+                .spawn(move || {
+                    let mut state = FileWriterState {
+                        path,
+                        max_bytes,
+                        max_backups,
+                        writer,
+                        written_bytes: 0,
+                    };
+                    if let Ok(meta) = std::fs::metadata(&state.path) {
+                        state.written_bytes = meta.len();
+                    }
 
-                while let Some(cmd) = rx.recv().await {
-                    match cmd {
-                        AuditCmd::Write(ev) => {
-                            if let Ok(line) = serde_json::to_string(&ev) {
-                                state.write_line(&line);
+                    while let Some(cmd) = rx.blocking_recv() {
+                        match cmd {
+                            AuditCmd::Write(ev) => {
+                                if let Ok(line) = serde_json::to_string(&ev)
+                                    && let Err(error) = state.write_line(&line)
+                                {
+                                    let previous = errors.inc();
+                                    if previous == 0 || previous.is_power_of_two() {
+                                        tracing::error!(%error, "audit file write failed");
+                                    }
+                                }
+                            }
+                            AuditCmd::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                            AuditCmd::Reopen => {
+                                state.reopen();
                             }
                         }
-                        AuditCmd::Reopen => {
-                            state.reopen();
-                        }
                     }
-                }
-                let _ = state.writer.flush();
-            });
+                    let _ = state.writer.flush();
+                })?;
             Some(tx)
         } else {
             None
         };
 
         Ok(Arc::new(Self {
+            dns: cfg.dns,
+            http: cfg.http,
+            request_seq: AtomicU64::new(1),
+            write_errors,
             tx,
             recent,
             recent_capacity,
@@ -194,10 +322,42 @@ impl AuditLogger {
 
     /// Returns up to `limit` most recent audit events (newest first).
     pub fn recent(&self, limit: usize) -> Vec<AuditEvent> {
+        self.recent_filtered(limit, None)
+    }
+
+    pub fn recent_filtered(&self, limit: usize, event: Option<&str>) -> Vec<AuditEvent> {
         self.recent
             .lock()
-            .map(|g| g.iter().rev().take(limit).cloned().collect())
+            .map(|g| {
+                g.iter()
+                    .rev()
+                    .filter(|e| event.is_none_or(|kind| kind == e.event))
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    pub(crate) fn next_request_id(&self) -> u64 {
+        self.request_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn write_errors(&self) -> u64 {
+        self.write_errors.get()
+    }
+
+    /// Wait for previously queued writes (each line is flushed by the writer).
+    pub(crate) async fn drain(&self, grace: Duration) {
+        if let Some(tx) = &self.tx {
+            let (done, ack) = tokio::sync::oneshot::channel();
+            let _ = tokio::time::timeout(grace, async {
+                if tx.send(AuditCmd::Flush(done)).await.is_ok() {
+                    let _ = ack.await;
+                }
+            })
+            .await;
+        }
     }
 
     pub fn dropped_count(&self) -> u64 {
@@ -214,15 +374,15 @@ struct FileWriterState {
 }
 
 impl FileWriterState {
-    fn write_line(&mut self, line: &str) {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
         let len = line.len() as u64 + 1;
         if self.written_bytes + len > self.max_bytes {
             self.rotate();
         }
-        if writeln!(self.writer, "{line}").is_ok() {
-            let _ = self.writer.flush();
-            self.written_bytes += len;
-        }
+        writeln!(self.writer, "{line}")?;
+        self.writer.flush()?;
+        self.written_bytes += len;
+        Ok(())
     }
 
     fn reopen(&mut self) {
@@ -294,4 +454,41 @@ fn open_audit_file(path: &Path) -> Result<BufWriter<File>> {
             ))
         })?;
     Ok(BufWriter::new(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_queue_counts_drops_and_retains_recent_events() {
+        let mut logger = AuditLogger::new(&AuditConfig::default(), None, None).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        Arc::get_mut(&mut logger).unwrap().tx = Some(tx);
+        logger.record(AuditEvent::new("client", "dns_query", "responded"));
+        logger.record(AuditEvent::new("client", "http_request", "responded"));
+        assert_eq!(logger.dropped_count(), 1);
+        assert_eq!(logger.write_errors(), 0);
+        assert_eq!(logger.recent(10).len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_write_errors_are_counted_separately_from_queue_drops() {
+        let logger = AuditLogger::new(
+            &AuditConfig {
+                enabled: true,
+                path: Some("/dev/full".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        logger.record(AuditEvent::new("client", "http_request", "responded"));
+        logger.drain(Duration::from_secs(2)).await;
+        assert_eq!(logger.write_errors(), 1);
+        assert_eq!(logger.dropped_count(), 0);
+        assert_eq!(logger.recent(1).len(), 1);
+    }
 }

@@ -1,5 +1,7 @@
 //! HTTP/1.1 forward proxy. Only the configured upstream transport supplies proxy credentials.
+use crate::audit::{AuditEvent, HttpRequestFields, PendingAudit};
 use crate::client::ClientFlow;
+use crate::client::upstream::ConnectedTunnel;
 use crate::error::Error;
 use crate::protocol::BoxTunnelStream;
 use crate::relay::RelayCounters;
@@ -34,13 +36,43 @@ pub(in crate::client) async fn serve(
     // Monitor socket errors separately so a reset can still cancel that request.
     let errors = TcpStream::from_std(stream.as_fd().try_clone_to_owned()?.into())?;
     let cancel = flow.cancel.clone();
-    let service = service_fn(move |req| {
-        let flow = flow.clone();
+    let metrics = flow.metrics.clone();
+    let service = service_fn(move |req: Request<Incoming>| {
+        let mut flow = flow.clone();
         let tasks = tasks.clone();
         async move {
-            let response = forward(req, flow, tasks)
-                .await
-                .unwrap_or_else(empty_response);
+            let started = Instant::now();
+            let connect = req.method() == Method::CONNECT;
+            let mut audit = flow.audit.http.enabled.then(|| {
+                let mut event = AuditEvent::new("client", "http_request", "cancelled");
+                flow.request_id = Some(flow.audit.next_request_id());
+                event.request_id = flow.request_id;
+                event.client_addr = Some(flow.peer_addr.to_string());
+                event.inbound = Some(flow.inbound.name.clone());
+                event.mode = Some("http".into());
+                event.http = Some(Box::new(HttpRequestFields {
+                    method: req.method().to_string(),
+                    path: (flow.audit.http.include_path
+                        && !connect
+                        && req.uri().path().starts_with('/'))
+                    .then(|| req.uri().path().to_owned()),
+                    status_source: None,
+                }));
+                PendingAudit::new(&flow.audit, started, event)
+            });
+            let result = forward(req, flow, tasks, started, &mut audit).await;
+            let (response, source, reason) = match result {
+                Ok(response) if connect => (response, "proxy", "tunnel_established"),
+                Ok(response) => (response, "origin", "origin_response"),
+                Err(rejection) => (empty_response(rejection.code), "proxy", rejection.reason),
+            };
+            if let Some(audit) = audit.as_mut() {
+                let event = audit.event();
+                event.status = "responded".into();
+                event.status_code = Some(response.status().as_u16());
+                event.reason = Some(reason);
+                event.http.as_mut().unwrap().status_source = Some(source);
+            }
             Ok::<_, Infallible>(response)
         }
     });
@@ -54,7 +86,11 @@ pub(in crate::client) async fn serve(
     tokio::select! {
         _ = cancel.cancelled() => {}
         _ = errors.ready(Interest::ERROR) => {}
-        _ = conn => {}
+        result = conn => {
+            if let Err(error) = result && error.is_parse() {
+                metrics.http_parse_errors.inc();
+            }
+        }
     }
     Ok(())
 }
@@ -63,6 +99,22 @@ fn empty_response(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
     response
+}
+
+struct Rejection {
+    code: StatusCode,
+    reason: &'static str,
+}
+
+impl From<StatusCode> for Rejection {
+    fn from(code: StatusCode) -> Self {
+        let reason = match code {
+            StatusCode::BAD_REQUEST => "invalid_request",
+            StatusCode::NOT_IMPLEMENTED => "unsupported_request",
+            _ => "invalid_origin_response",
+        };
+        Self { code, reason }
+    }
 }
 
 fn gateway_error(error: Error) -> StatusCode {
@@ -126,19 +178,55 @@ fn data_body(incoming: Incoming) -> Body {
     }
 }
 
+async fn connect_origin(
+    flow: &ClientFlow,
+    target: &TargetAddr,
+    started: Instant,
+    audit: &mut Option<PendingAudit>,
+) -> Result<ConnectedTunnel, Rejection> {
+    let tunnel = flow.connect(target, started).await.map_err(|e| Rejection {
+        code: gateway_error(e),
+        reason: "upstream_connect_failed",
+    })?;
+    if let Some(audit) = audit {
+        let event = audit.event();
+        event.upstream = Some(tunnel.upstream_name.clone());
+        event.protocol = Some(tunnel.protocol.to_owned());
+    }
+    Ok(tunnel)
+}
+
 async fn forward(
     mut req: Request<Incoming>,
     mut flow: ClientFlow,
     tasks: TaskTracker,
-) -> Result<Response<Body>, StatusCode> {
-    let started = Instant::now();
+    started: Instant,
+    audit: &mut Option<PendingAudit>,
+) -> Result<Response<Body>, Rejection> {
     let uri = req.uri();
     let authority = uri.authority().ok_or(StatusCode::BAD_REQUEST)?;
     if authority.as_str().contains('@') {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    if req.method() == Method::CONNECT {
+    let connect = req.method() == Method::CONNECT;
+    if !connect && uri.scheme_str() != Some("http") {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let destination = if !connect && authority.host() == authority.as_str() {
+        format!("{authority}:80")
+    } else {
+        authority.to_string()
+    };
+    let parsed_target = TargetAddr::parse_authority(&destination);
+    if let (Some(audit), Ok(target)) = (audit.as_mut(), &parsed_target) {
+        audit.event().target = Some(target.to_authority());
+    }
+    if !connect && req.headers().contains_key(header::UPGRADE) {
+        return Err(StatusCode::NOT_IMPLEMENTED.into());
+    }
+    let target = parsed_target.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if connect {
         if uri.scheme().is_some()
             || uri.path_and_query().is_some()
             || req.headers().contains_key(header::TRANSFER_ENCODING)
@@ -147,14 +235,9 @@ async fn forward(
                 .get(header::CONTENT_LENGTH)
                 .is_some_and(|v| v != "0")
         {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(StatusCode::BAD_REQUEST.into());
         }
-        let target =
-            TargetAddr::parse_authority(authority.as_str()).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let tunnel = flow
-            .connect(&target, started)
-            .await
-            .map_err(gateway_error)?;
+        let tunnel = connect_origin(&flow, &target, started, audit).await?;
         let upgrade = hyper::upgrade::on(&mut req);
         tasks.spawn(async move {
             let upgraded = tokio::select! {
@@ -169,18 +252,6 @@ async fn forward(
         return Ok(empty_response(StatusCode::OK));
     }
 
-    if uri.scheme_str() != Some("http") {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if req.headers().contains_key(header::UPGRADE) {
-        return Err(StatusCode::NOT_IMPLEMENTED);
-    }
-    let destination = if authority.host() == authority.as_str() {
-        format!("{authority}:80")
-    } else {
-        authority.to_string()
-    };
-    let target = TargetAddr::parse_authority(&destination).map_err(|_| StatusCode::BAD_REQUEST)?;
     let host = HeaderValue::from_str(authority.as_str()).map_err(|_| StatusCode::BAD_REQUEST)?;
     let path = uri.path_and_query().map_or("/", |p| p.as_str());
     let path = if path.starts_with('?') {
@@ -205,10 +276,7 @@ async fn forward(
     // Each origin connection belongs to exactly one request. The downstream may stay alive.
     req.headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
-    let tunnel = flow
-        .connect(&target, started)
-        .await
-        .map_err(gateway_error)?;
+    let tunnel = connect_origin(&flow, &target, started, audit).await?;
     flow.cancel = flow.cancel.child_token();
     let request_guard = flow.cancel.clone().drop_guard();
     let idle_timeout = flow.relay_opts.idle_timeout;
@@ -229,13 +297,16 @@ async fn forward(
         Ok(resp) => resp,
         Err(_) => {
             let error = done_rx.await.ok().and_then(Result::err);
-            return Err(error.map_or(StatusCode::BAD_GATEWAY, gateway_error));
+            return Err(Rejection {
+                code: error.map_or(StatusCode::BAD_GATEWAY, gateway_error),
+                reason: "origin_io",
+            });
         }
     };
     if resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
         || resp.status() == StatusCode::SWITCHING_PROTOCOLS
     {
-        return Err(StatusCode::BAD_GATEWAY);
+        return Err(StatusCode::BAD_GATEWAY.into());
     }
     strip_hop_headers(resp.headers_mut()).map_err(|_| StatusCode::BAD_GATEWAY)?;
     // Hyper frames the downstream response for this hop, including a detectable
