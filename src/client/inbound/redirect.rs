@@ -2,7 +2,6 @@ use crate::client::config::InboundConfig;
 use crate::client::inbound::{AcceptedInbound, check_self_loop};
 use crate::error::{Error, Result};
 use crate::target::normalize_socket_addr;
-use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -23,26 +22,8 @@ pub struct RedirectListener {
 
 impl RedirectListener {
     pub fn bind(cfg: &InboundConfig) -> Result<Self> {
-        let domain = match cfg.listen {
-            SocketAddr::V4(_) => Domain::IPV4,
-            SocketAddr::V6(_) => Domain::IPV6,
-        };
-        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        socket.set_reuse_address(true)?;
-        if cfg.reuse_port {
-            socket.set_reuse_port(true)?;
-        }
-        if cfg.listen.is_ipv6() {
-            socket.set_only_v6(cfg.ipv6_only)?;
-        }
-        socket.set_nonblocking(true)?;
-        socket.bind(&cfg.listen.into())?;
-        socket.listen(1024)?;
-
-        let std_listener: std::net::TcpListener = socket.into();
-        let local_addr = std_listener.local_addr()?;
-        let listener = TcpListener::from_std(std_listener)?;
-
+        let listener = super::bind_tcp_listener(cfg)?;
+        let local_addr = listener.local_addr()?;
         Ok(Self {
             listener,
             local_addr,

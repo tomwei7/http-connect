@@ -145,6 +145,7 @@ impl Default for IptablesConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InboundMode {
+    Http,
     Redirect,
     Tproxy,
 }
@@ -152,6 +153,7 @@ pub enum InboundMode {
 impl InboundMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            InboundMode::Http => "http",
             InboundMode::Redirect => "redirect",
             InboundMode::Tproxy => "tproxy",
         }
@@ -804,6 +806,16 @@ impl ClientConfig {
                     "duplicate inbound listen address '{}'",
                     inbound.listen
                 )));
+            }
+            if inbound.mode == InboundMode::Http {
+                if !inbound.listen.ip().is_loopback() {
+                    return Err(Error::Config(
+                        "unauthenticated HTTP proxy must listen on a loopback address".into(),
+                    ));
+                }
+                if inbound.sniff.enabled {
+                    return Err(Error::Config("HTTP proxy targets come from the request; disable sniffing on this inbound".into()));
+                }
             }
             if inbound.sniff.enabled && inbound.sniff.protocols.is_empty() {
                 return Err(Error::Config(format!(

@@ -137,8 +137,8 @@ impl TargetAcl {
 }
 
 fn domain_matches(host: &str, pattern: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    let p = pattern.trim().to_ascii_lowercase();
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     if let Some(suffix) = p.strip_prefix("*.") {
         h == suffix || h.ends_with(&format!(".{suffix}"))
     } else {
@@ -226,5 +226,9 @@ mod tests {
 
         let bad_dom = TargetAddr::Domain("db.internal.local".into(), 443);
         assert!(acl.check_pre_resolve(&bad_dom).is_err());
+        let absolute = TargetAddr::parse_authority("Db.Internal.Local.:443").unwrap();
+        assert!(acl.check_pre_resolve(&absolute).is_err());
+        assert!(domain_matches("db.internal.local", "*.internal.local."));
+        assert!(domain_matches("example.com.", "example.com"));
     }
 }

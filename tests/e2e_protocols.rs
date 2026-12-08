@@ -674,3 +674,147 @@ async fn regression_cold_start_h2_pool_acl_403_no_trip_and_terminated_byte_audit
 
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn explicit_http_proxy_auth_reload_connect_and_forward() {
+    use axum::body::{Body, to_bytes};
+    use http::{Request, StatusCode, header};
+    use http_connect::client::{ClientRuntime, config::ClientConfig};
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let server = ServerRuntime::start(make_server_cfg(
+        vec![ServerListenerConfig {
+            name: "upstream".into(),
+            protocol: ServerProtocol::H2c,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            tls: None,
+        }],
+        ServerAuthConfig {
+            required: true,
+            realm: "upstream".into(),
+            users: vec![BasicAuthConfig {
+                username: "proxy".into(),
+                password: "valid".into(),
+            }],
+        },
+        ServerAclConfig::default(),
+    ))
+    .await
+    .unwrap();
+    let upstream = server.bound_listeners[0].2;
+    let dir = tempfile::tempdir().unwrap();
+    let upstreams_file = dir.path().join("upstreams.toml");
+    let configure = |password: &str| {
+        std::fs::write(
+            &upstreams_file,
+            format!(
+                r#"
+[[upstreams]]
+name = "h2c"
+protocol = "h2c"
+address = "{upstream}"
+[upstreams.auth]
+username = "proxy"
+password = "{password}"
+"#
+            ),
+        )
+        .unwrap()
+    };
+    configure("invalid");
+    let cfg = r#"
+upstreams_file = "upstreams.toml"
+[reload]
+watch_file = false
+[admin]
+enabled = false
+[[inbounds]]
+name = "proxy"
+mode = "http"
+listen = "127.0.0.1:0"
+"#;
+    assert!(
+        ClientConfig::parse_and_resolve(&cfg.replace("127.0.0.1:0", "0.0.0.0:0"), dir.path())
+            .is_err()
+    );
+    let client = ClientRuntime::start(ClientConfig::parse_and_resolve(cfg, dir.path()).unwrap())
+        .await
+        .unwrap();
+    let proxy = client.bound_inbounds[0].1;
+    let echo = spawn_echo_server().await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut failed = BufReader::new(TcpStream::connect(proxy).await.unwrap());
+        let connect = format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n");
+        failed.write_all(connect.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        failed.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 502 "), "{line}");
+        loop {
+            line.clear();
+            assert!(failed.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" { break }
+            assert!(!line.to_ascii_lowercase().starts_with("proxy-authenticate:"));
+        }
+
+        configure("valid");
+        client.reloader.reload("test").await.unwrap();
+        let mut tunnel = BufReader::new(TcpStream::connect(proxy).await.unwrap());
+        tunnel.write_all(format!("{connect}early").as_bytes()).await.unwrap();
+        line.clear();
+        tunnel.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+        loop {
+            line.clear();
+            assert!(tunnel.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" { break }
+        }
+        let mut payload = [0; 5];
+        tunnel.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"early");
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(TcpStream::connect(proxy).await.unwrap())).await.unwrap();
+        tokio::spawn(conn);
+        for n in 0..2 {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = origin.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let (sock, _) = origin.accept().await.unwrap();
+                let mut stream = BufReader::new(sock);
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" { break }
+                    head.push_str(&line);
+                }
+                assert!(head.starts_with("POST /path?q=1 HTTP/1.1\r\n"));
+                let head = head.to_ascii_lowercase();
+                assert!(head.contains(&format!("host: {addr}\r\n")));
+                assert!(head.contains("authorization: bearer origin\r\n"));
+                assert!(!head.contains("proxy-authorization") && !head.contains("x-remove"));
+                let mut body = [0; 4];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"body");
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: X-Remove\r\nX-Remove: private\r\n\r\n{n}").as_bytes()).await.unwrap();
+            });
+            let req = Request::post(format!("http://{addr}/path?q=1"))
+                .header(header::HOST,"ignored.example")
+                .header(header::AUTHORIZATION, "Bearer origin")
+                .header(header::PROXY_AUTHORIZATION,"Basic unused")
+                .header(header::CONNECTION,"X-Remove")
+                .header("X-Remove","local")
+                .body(Body::from("body")).unwrap();
+            sender.ready().await.unwrap();
+            let response = sender.send_request(req).await.unwrap();
+            task.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.headers().contains_key("x-remove"));
+            assert_eq!(to_bytes(Body::new(response.into_body()), 8).await.unwrap(), n.to_string());
+        }
+    }).await.expect("HTTP proxy requests timed out");
+    client.shutdown().await;
+    server.shutdown().await;
+}

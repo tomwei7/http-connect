@@ -78,7 +78,9 @@ impl TargetAddr {
             return Ok(TargetAddr::Ip(SocketAddr::new(ip, port)));
         }
 
-        validate_domain(host).map_err(|reason| Error::InvalidTarget(input.to_string(), reason))?;
+        // Keep the root dot when dialing so an absolute DNS name stays absolute.
+        validate_domain(host.strip_suffix('.').unwrap_or(host))
+            .map_err(|reason| Error::InvalidTarget(input.to_string(), reason))?;
         Ok(TargetAddr::Domain(host.to_ascii_lowercase(), port))
     }
 }
@@ -159,6 +161,9 @@ mod tests {
         let dom = TargetAddr::parse_authority("Example.COM:443").unwrap();
         assert_eq!(dom, TargetAddr::Domain("example.com".into(), 443));
         assert_eq!(dom.to_authority(), "example.com:443");
+        let absolute = TargetAddr::parse_authority("Example.COM.:443").unwrap();
+        assert_eq!(absolute.to_authority(), "example.com.:443");
+        assert!(TargetAddr::parse_authority("example.com..:443").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # `http-connect`
 
-Linux-only transparent TCP proxy (`hc-client`) and full-protocol HTTP CONNECT proxy server (`hc-server`) written in Rust.
+Linux transparent TCP and local HTTP forward proxy (`hc-client`) and full-protocol HTTP CONNECT proxy server (`hc-server`) written in Rust.
 
 ## Features
 
@@ -69,6 +69,41 @@ cargo build --release
   --fwmark 0x1 \
   --sniff
 ```
+
+### Use a local HTTP proxy
+
+Start a loopback listener using your existing upstream configuration:
+
+```bash
+./target/release/hc-client --mode http --listen 127.0.0.1:3128 --upstreams-file /path/to/upstreams.toml
+curl -x http://127.0.0.1:3128 http://example.com/
+curl -x http://127.0.0.1:3128 https://example.com/
+```
+
+Applications can set both `http_proxy` and `https_proxy` to `http://127.0.0.1:3128`.
+The client accepts absolute-form HTTP requests and HTTPS CONNECT tunnels. Configure
+upstream credentials, transport protocol and certificates in the upstreams file.
+Only processes with access to this loopback listener should be trusted to use those credentials.
+Upstream authentication failures return HTTP 502 to the application.
+
+To use the same listener in a client configuration:
+
+```toml
+upstreams_file = "./upstreams.toml"
+
+[[inbounds]]
+name = "local-http"
+mode = "http"
+listen = "127.0.0.1:3128"
+```
+
+HTTP inbounds use the destination in each request. They can coexist with transparent
+listeners and work without firewall rules or sniffing. Use CONNECT for upgraded protocols;
+the ordinary HTTP forwarding path supports streamed bodies and drops trailers.
+An origin idle timeout before response headers returns 504. A timeout during a streamed
+response interrupts the download. TCP resets release the upstream immediately. A TCP
+FIN alone leaves the response readable, so a silent origin can keep that request alive
+until the configured relay idle timeout.
 
 ### Hot Reload External Upstreams
 ```bash

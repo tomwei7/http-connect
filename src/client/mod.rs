@@ -10,18 +10,20 @@ pub mod upstream;
 use crate::admin::{AdminState, spawn_admin_server};
 use crate::audit::{AuditEvent, AuditLogger};
 use crate::client::config::{InboundConfig, ResolvedClientConfig};
-use crate::client::inbound::InboundListener;
+use crate::client::inbound::{InboundConnection, InboundListener, http_proxy};
 use crate::client::iptables::IptablesGuard;
 use crate::client::reload::UpstreamsReloader;
 use crate::client::sniff::sniff_stream;
-use crate::client::upstream::UpstreamManager;
+use crate::client::upstream::{ConnectedTunnel, UpstreamManager};
 use crate::error::{Error, Result};
 use crate::metrics::{
     ActiveConnLabels, BytesLabels, DurationLabels, EventLabels, Metrics, ResultLabels,
     TotalConnLabels, UpstreamOnlyLabels, UpstreamProtoLabels,
 };
-use crate::relay::{RelayOptions, relay_bidirectional};
+use crate::protocol::BoxTunnelStream;
+use crate::relay::{RelayCounters, RelayOptions, relay_bidirectional};
 use crate::state::{ConnRegistry, NewConnMeta};
+use crate::target::TargetAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -49,6 +51,7 @@ pub struct ClientRuntime {
 impl ClientRuntime {
     /// Initializes and starts `hc-client` (listeners, optional iptables, file watcher, admin/dashboard/metrics).
     pub async fn start(cfg: ResolvedClientConfig) -> Result<Self> {
+        cfg.main.validate_base()?;
         crate::common_config::init_crypto_provider();
 
         let metrics = Metrics::new();
@@ -154,7 +157,7 @@ impl ClientRuntime {
                 loop {
                     let accepted = tokio::select! {
                         _ = cancel.cancelled() => break,
-                        res = listener.accept() => res,
+                        res = listener.accept_connection() => res,
                     };
                     match accepted {
                         Ok(acc) => {
@@ -164,20 +167,43 @@ impl ClientRuntime {
                             let audit = audit.clone();
                             let metrics = metrics.clone();
                             let cancel = cancel.clone();
+                            let children = tracker.clone();
                             tracker.spawn(async move {
-                                handle_client_stream(
-                                    acc.stream,
-                                    acc.peer_addr,
-                                    acc.orig_dst,
-                                    in_cfg,
-                                    relay_opts,
-                                    reloader,
-                                    registry,
-                                    audit,
-                                    metrics,
-                                    cancel,
-                                )
-                                .await;
+                                match acc {
+                                    InboundConnection::Transparent(acc) => {
+                                        handle_client_stream(
+                                            acc.stream,
+                                            acc.peer_addr,
+                                            acc.orig_dst,
+                                            in_cfg,
+                                            relay_opts,
+                                            reloader,
+                                            registry,
+                                            audit,
+                                            metrics,
+                                            cancel,
+                                        )
+                                        .await
+                                    }
+                                    InboundConnection::Http(stream, peer_addr) => {
+                                        let flow = ClientFlow {
+                                            inbound: in_cfg,
+                                            peer_addr,
+                                            orig_dst: None,
+                                            sniff_protocol: None,
+                                            sniffed_host: None,
+                                            relay_opts,
+                                            reloader,
+                                            registry,
+                                            audit,
+                                            metrics,
+                                            cancel,
+                                        };
+                                        if let Err(error) = http_proxy::serve(stream, flow, children).await {
+                                            tracing::debug!(%peer_addr, %error, "HTTP proxy connection ended");
+                                        }
+                                    }
+                                }
                             });
                         }
                         Err(Error::LoopDetected(orig_dst)) => {
@@ -259,8 +285,6 @@ pub async fn handle_client_stream<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let total_start = Instant::now();
-    let mode_str = inbound.mode.as_str().to_string();
-
     // 1. Optional TLS SNI / HTTP Host sniffing.
     let (prefixed_stream, target, sniff_outcome) =
         sniff_stream(stream, orig_dst, &inbound.sniff).await;
@@ -274,183 +298,249 @@ pub async fn handle_client_stream<S>(
 
     let sniffed_host = sniff_outcome.host().map(|s| s.to_string());
 
-    // 2. Acquire upstream CONNECT tunnel from the currently active (hot-reloadable) UpstreamManager.
-    let mgr = reloader.current();
-    let connected = match mgr.connect(&target).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                inbound = %inbound.name,
-                peer = %peer_addr,
-                target = %target,
-                error = %e,
-                "failed to establish upstream CONNECT tunnel"
-            );
-            metrics
-                .connections_total
-                .get_or_create(&TotalConnLabels {
-                    inbound: inbound.name.clone(),
-                    mode: mode_str.clone(),
-                    upstream: "none".into(),
-                    protocol: "none".into(),
-                    result: "connect_error".into(),
-                })
-                .inc();
-
-            let mut ev = AuditEvent::new("client", "connect_failed", "upstream_error");
-            ev.inbound = Some(inbound.name.clone());
-            ev.mode = Some(mode_str);
-            ev.client_addr = Some(peer_addr.to_string());
-            ev.orig_dst = Some(orig_dst.to_string());
-            ev.sniff_protocol = Some(sniff_outcome.protocol_label().into());
-            ev.sniffed_host = sniffed_host;
-            ev.target = Some(target.to_authority());
-            ev.duration_ms = Some(total_start.elapsed().as_millis() as u64);
-            ev.error = Some(e.to_string());
-            audit.record(ev);
-            return;
-        }
+    let flow = ClientFlow {
+        inbound,
+        peer_addr,
+        orig_dst: Some(orig_dst),
+        sniff_protocol: Some(sniff_outcome.protocol_label()),
+        sniffed_host,
+        relay_opts,
+        reloader,
+        registry,
+        audit,
+        metrics,
+        cancel,
     };
+    if let Ok(connected) = flow.connect(&target, total_start).await {
+        flow.relay(prefixed_stream, target, connected, total_start)
+            .await;
+    }
+}
 
-    if connected.retries > 0 {
-        metrics
-            .upstream_retries_total
-            .get_or_create(&UpstreamOnlyLabels {
-                upstream: connected.upstream_name.clone(),
-            })
-            .inc_by(connected.retries as u64);
+#[derive(Clone)]
+struct ClientFlow {
+    inbound: InboundConfig,
+    peer_addr: SocketAddr,
+    orig_dst: Option<SocketAddr>,
+    sniff_protocol: Option<&'static str>,
+    sniffed_host: Option<String>,
+    relay_opts: RelayOptions,
+    reloader: Arc<UpstreamsReloader>,
+    registry: Arc<ConnRegistry>,
+    audit: Arc<AuditLogger>,
+    metrics: Arc<Metrics>,
+    cancel: CancellationToken,
+}
+
+impl ClientFlow {
+    async fn connect(&self, target: &TargetAddr, total_start: Instant) -> Result<ConnectedTunnel> {
+        // 2. Acquire upstream CONNECT tunnel from the currently active (hot-reloadable) UpstreamManager.
+        let mgr = self.reloader.current();
+        match mgr.connect(target).await {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                tracing::warn!(
+                    inbound = %self.inbound.name,
+                    peer = %self.peer_addr,
+                    target = %target,
+                    error = %e,
+                    "failed to establish upstream CONNECT tunnel"
+                );
+                self.metrics
+                    .connections_total
+                    .get_or_create(&TotalConnLabels {
+                        inbound: self.inbound.name.clone(),
+                        mode: self.inbound.mode.as_str().into(),
+                        upstream: "none".into(),
+                        protocol: "none".into(),
+                        result: "connect_error".into(),
+                    })
+                    .inc();
+
+                let mut ev = AuditEvent::new("client", "connect_failed", "upstream_error");
+                ev.inbound = Some(self.inbound.name.clone());
+                ev.mode = Some(self.inbound.mode.as_str().into());
+                ev.client_addr = Some(self.peer_addr.to_string());
+                ev.orig_dst = self.orig_dst.map(|a| a.to_string());
+                ev.sniff_protocol = self.sniff_protocol.map(str::to_owned);
+                ev.sniffed_host = self.sniffed_host.clone();
+                ev.target = Some(target.to_authority());
+                ev.duration_ms = Some(total_start.elapsed().as_millis() as u64);
+                ev.error = Some(e.to_string());
+                self.audit.record(ev);
+                Err(e)
+            }
+        }
     }
 
-    metrics
-        .upstream_handshake_duration_seconds
-        .get_or_create(&UpstreamProtoLabels {
+    async fn relay<S: AsyncRead + AsyncWrite + Unpin + Send>(
+        &self,
+        stream: S,
+        target: TargetAddr,
+        connected: ConnectedTunnel,
+        total_start: Instant,
+    ) {
+        let _ = self
+            .with_tunnel(
+                target,
+                connected,
+                total_start,
+                |remote, counters, cancel| async move {
+                    relay_bidirectional(stream, remote, self.relay_opts, counters, cancel)
+                        .await
+                        .map(|_| ())
+                },
+            )
+            .await;
+    }
+
+    async fn with_tunnel<F, Fut>(
+        &self,
+        target: TargetAddr,
+        connected: ConnectedTunnel,
+        total_start: Instant,
+        run: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(BoxTunnelStream, RelayCounters, CancellationToken) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        if connected.retries > 0 {
+            self.metrics
+                .upstream_retries_total
+                .get_or_create(&UpstreamOnlyLabels {
+                    upstream: connected.upstream_name.clone(),
+                })
+                .inc_by(connected.retries as u64);
+        }
+
+        self.metrics
+            .upstream_handshake_duration_seconds
+            .get_or_create(&UpstreamProtoLabels {
+                upstream: connected.upstream_name.clone(),
+                protocol: connected.protocol.to_string(),
+            })
+            .observe(connected.connect_ms as f64 / 1000.0);
+
+        // 3. Register active connection & wire live Prometheus byte counters.
+        // `conn_cancel` is a child token of `cancel`, so no extra watcher task is needed.
+        let active_labels = ActiveConnLabels {
+            inbound: self.inbound.name.clone(),
+            mode: self.inbound.mode.as_str().into(),
             upstream: connected.upstream_name.clone(),
             protocol: connected.protocol.to_string(),
-        })
-        .observe(connected.connect_ms as f64 / 1000.0);
+        };
+        let active_gauge = self
+            .metrics
+            .connections_active
+            .get_or_create(&active_labels)
+            .clone();
+        active_gauge.inc();
 
-    // 3. Register active connection & wire live Prometheus byte counters.
-    // `conn_cancel` is a child token of `cancel`, so no extra watcher task is needed.
-    let active_labels = ActiveConnLabels {
-        inbound: inbound.name.clone(),
-        mode: mode_str.clone(),
-        upstream: connected.upstream_name.clone(),
-        protocol: connected.protocol.to_string(),
-    };
-    let active_gauge = metrics
-        .connections_active
-        .get_or_create(&active_labels)
-        .clone();
-    active_gauge.inc();
+        let tx_counter = self
+            .metrics
+            .bytes_total
+            .get_or_create(&BytesLabels {
+                direction: "tx".into(),
+                inbound: self.inbound.name.clone(),
+                upstream: connected.upstream_name.clone(),
+                protocol: connected.protocol.to_string(),
+            })
+            .clone();
+        let rx_counter = self
+            .metrics
+            .bytes_total
+            .get_or_create(&BytesLabels {
+                direction: "rx".into(),
+                inbound: self.inbound.name.clone(),
+                upstream: connected.upstream_name.clone(),
+                protocol: connected.protocol.to_string(),
+            })
+            .clone();
 
-    let tx_counter = metrics
-        .bytes_total
-        .get_or_create(&BytesLabels {
-            direction: "tx".into(),
-            inbound: inbound.name.clone(),
-            upstream: connected.upstream_name.clone(),
-            protocol: connected.protocol.to_string(),
-        })
-        .clone();
-    let rx_counter = metrics
-        .bytes_total
-        .get_or_create(&BytesLabels {
-            direction: "rx".into(),
-            inbound: inbound.name.clone(),
-            upstream: connected.upstream_name.clone(),
-            protocol: connected.protocol.to_string(),
-        })
-        .clone();
+        let (conn_id, counters, conn_cancel) = self.registry.register(
+            NewConnMeta {
+                inbound: self.inbound.name.clone(),
+                mode: self.inbound.mode.as_str().into(),
+                client_addr: self.peer_addr.to_string(),
+                orig_dst: self.orig_dst.map(|a| a.to_string()),
+                sniffed_host: self.sniffed_host.clone(),
+                target: target.to_authority(),
+                upstream: Some(connected.upstream_name.clone()),
+                username: None,
+                protocol: connected.protocol.to_string(),
+            },
+            &self.cancel,
+            Some(Arc::new(move |n| {
+                tx_counter.inc_by(n);
+            })),
+            Some(Arc::new(move |n| {
+                rx_counter.inc_by(n);
+            })),
+        );
 
-    let (conn_id, counters, conn_cancel) = registry.register(
-        NewConnMeta {
-            inbound: inbound.name.clone(),
-            mode: mode_str.clone(),
-            client_addr: peer_addr.to_string(),
-            orig_dst: Some(orig_dst.to_string()),
-            sniffed_host: sniffed_host.clone(),
-            target: target.to_authority(),
-            upstream: Some(connected.upstream_name.clone()),
-            username: None,
-            protocol: connected.protocol.to_string(),
-        },
-        &cancel,
-        Some(Arc::new(move |n| {
-            tx_counter.inc_by(n);
-        })),
-        Some(Arc::new(move |n| {
-            rx_counter.inc_by(n);
-        })),
-    );
+        let relay_res = run(connected.stream, counters.clone(), conn_cancel).await;
+        self.registry.unregister(conn_id);
+        active_gauge.dec();
+        drop(connected._guard);
 
-    // 4. Bidirectional relay.
-    let relay_res = relay_bidirectional(
-        prefixed_stream,
-        connected.stream,
-        relay_opts,
-        counters.clone(),
-        conn_cancel,
-    )
-    .await;
-    registry.unregister(conn_id);
-    active_gauge.dec();
-    drop(connected._guard);
+        let duration_ms = total_start.elapsed().as_millis() as u64;
+        let bytes_tx = counters.tx.load(Ordering::Relaxed);
+        let bytes_rx = counters.rx.load(Ordering::Relaxed);
 
-    let duration_ms = total_start.elapsed().as_millis() as u64;
-    let bytes_tx = counters.tx.load(Ordering::Relaxed);
-    let bytes_rx = counters.rx.load(Ordering::Relaxed);
+        let (result_label, event_name, status_str, err_msg) = match &relay_res {
+            Ok(_) => ("ok", "connection_closed", "ok", None),
+            Err(Error::Terminated) => (
+                "terminated",
+                "connection_terminated",
+                "terminated",
+                Some("terminated by admin/shutdown".into()),
+            ),
+            Err(Error::Timeout(m)) => ("timeout", "connection_closed", "timeout", Some(m.clone())),
+            Err(e) => (
+                "relay_error",
+                "connection_closed",
+                "error",
+                Some(e.to_string()),
+            ),
+        };
 
-    let (result_label, event_name, status_str, err_msg) = match &relay_res {
-        Ok(_) => ("ok", "connection_closed", "ok", None),
-        Err(Error::Terminated) => (
-            "terminated",
-            "connection_terminated",
-            "terminated",
-            Some("terminated by admin/shutdown".into()),
-        ),
-        Err(Error::Timeout(m)) => ("timeout", "connection_closed", "timeout", Some(m.clone())),
-        Err(e) => (
-            "relay_error",
-            "connection_closed",
-            "error",
-            Some(e.to_string()),
-        ),
-    };
+        self.metrics
+            .connections_total
+            .get_or_create(&TotalConnLabels {
+                inbound: self.inbound.name.clone(),
+                mode: self.inbound.mode.as_str().into(),
+                upstream: connected.upstream_name.clone(),
+                protocol: connected.protocol.to_string(),
+                result: result_label.into(),
+            })
+            .inc();
+        self.metrics
+            .connection_duration_seconds
+            .get_or_create(&DurationLabels {
+                inbound: self.inbound.name.clone(),
+                upstream: connected.upstream_name.clone(),
+                protocol: connected.protocol.to_string(),
+            })
+            .observe(duration_ms as f64 / 1000.0);
 
-    metrics
-        .connections_total
-        .get_or_create(&TotalConnLabels {
-            inbound: inbound.name.clone(),
-            mode: mode_str.clone(),
-            upstream: connected.upstream_name.clone(),
-            protocol: connected.protocol.to_string(),
-            result: result_label.into(),
-        })
-        .inc();
-    metrics
-        .connection_duration_seconds
-        .get_or_create(&DurationLabels {
-            inbound: inbound.name.clone(),
-            upstream: connected.upstream_name.clone(),
-            protocol: connected.protocol.to_string(),
-        })
-        .observe(duration_ms as f64 / 1000.0);
-
-    let mut ev = AuditEvent::new("client", event_name, status_str);
-    ev.conn_id = Some(conn_id);
-    ev.inbound = Some(inbound.name.clone());
-    ev.mode = Some(mode_str);
-    ev.client_addr = Some(peer_addr.to_string());
-    ev.orig_dst = Some(orig_dst.to_string());
-    ev.sniff_protocol = Some(sniff_outcome.protocol_label().into());
-    ev.sniffed_host = sniffed_host;
-    ev.target = Some(target.to_authority());
-    ev.upstream = Some(connected.upstream_name);
-    ev.protocol = Some(connected.protocol.to_string());
-    ev.connect_ms = Some(connected.connect_ms);
-    ev.duration_ms = Some(duration_ms);
-    ev.bytes_tx = Some(bytes_tx);
-    ev.bytes_rx = Some(bytes_rx);
-    ev.error = err_msg;
-    audit.record(ev);
+        let mut ev = AuditEvent::new("client", event_name, status_str);
+        ev.conn_id = Some(conn_id);
+        ev.inbound = Some(self.inbound.name.clone());
+        ev.mode = Some(self.inbound.mode.as_str().into());
+        ev.client_addr = Some(self.peer_addr.to_string());
+        ev.orig_dst = self.orig_dst.map(|a| a.to_string());
+        ev.sniff_protocol = self.sniff_protocol.map(str::to_owned);
+        ev.sniffed_host = self.sniffed_host.clone();
+        ev.target = Some(target.to_authority());
+        ev.upstream = Some(connected.upstream_name);
+        ev.protocol = Some(connected.protocol.to_string());
+        ev.connect_ms = Some(connected.connect_ms);
+        ev.duration_ms = Some(duration_ms);
+        ev.bytes_tx = Some(bytes_tx);
+        ev.bytes_rx = Some(bytes_rx);
+        ev.error = err_msg;
+        self.audit.record(ev);
+        relay_res
+    }
 }
