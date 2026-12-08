@@ -8,8 +8,8 @@ use crate::error::{Error, Result};
 use crate::metrics::{HealthCheckModeLabels, HealthCheckResultLabels, Metrics};
 use crate::target::TargetAddr;
 use crate::transport::tls::build_client_tls_config;
+use crate::transport::tls::tls_server_name;
 use chrono::Utc;
-use rustls::pki_types::ServerName;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -456,7 +456,7 @@ where
         let tls_cfg = inner_tls
             .ok_or_else(|| Error::Tls("missing inner TLS config for https health probe".into()))?;
         let host = parsed.target.host_str();
-        let server_name = ServerName::try_from(host.clone())
+        let server_name = tls_server_name(&host)
             .map_err(|_| Error::Tls(format!("invalid TLS server name '{host}' in probe URL")))?;
         let tls_stream = TlsConnector::from(tls_cfg)
             .connect(server_name, stream)

@@ -26,11 +26,11 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
+domain = { version = "0.13.1", default-features = false, features = ["std"] }
 futures-util = "0.3"
 h2 = "0.4"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
-hickory-proto = { version = "0.25", default-features = false, features = ["std"] }
 http = "1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -58,6 +58,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 webpki-roots = "0.26"
 
 [dev-dependencies]
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 rcgen = "0.13"
 tempfile = "3"
 

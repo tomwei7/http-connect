@@ -103,7 +103,7 @@ impl DnsConfig {
             TargetAddr::parse_authority(authority.as_str())?
         };
         if https_uri.is_some() {
-            rustls::pki_types::ServerName::try_from(target.host_str()).map_err(|_| invalid())?;
+            crate::transport::tls::tls_server_name(&target.host_str()).map_err(|_| invalid())?;
         }
         Ok(Endpoint { target, https_uri })
     }

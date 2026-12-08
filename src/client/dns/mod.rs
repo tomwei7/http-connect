@@ -10,7 +10,7 @@ use super::reload::Generation;
 use super::reload::UpstreamsReloader;
 use crate::error::{Error, Result};
 use crate::metrics::{DnsLabels, Metrics};
-use hickory_proto::op::ResponseCode;
+use domain::base::iana::OptRcode;
 use outbound::Resolver;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -162,17 +162,17 @@ impl Service {
         inbound: &'static str,
         start: Instant,
     ) -> std::result::Result<Exchange, Option<Vec<u8>>> {
-        let request = match Request::parse(bytes) {
-            Ok(request) => request,
+        let admission = match self.inflight.clone().try_acquire_owned() {
+            Ok(permit) => Request::parse(bytes).map(|request| (request, permit)),
+            Err(_) => Err(Request::overloaded(bytes)),
+        };
+        let (request, permit) = match admission {
+            Ok(admitted) => admitted,
             Err(Reject::Drop) => return Err(None),
             Err(Reject::Reply(reply, kind)) => {
                 self.record(inbound, kind, start);
                 return Err(Some(reply));
             }
-        };
-        let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
-            self.record(inbound, "overload", start);
-            return Err(Some(request.servfail()));
         };
         self.metrics.dns_inflight.inc();
         Ok(Exchange {
@@ -191,27 +191,28 @@ impl Service {
         start: Instant,
     ) -> Vec<u8> {
         let request = &exchange.request;
+        let deadline = start + self.config.timeout;
         let result = timeout_at(
-            start + self.config.timeout,
-            self.resolver.exchange(&exchange.generation, request, bytes),
+            deadline,
+            self.resolver
+                .exchange(&exchange.generation, request, bytes, deadline),
         )
         .await
         .unwrap_or(Err("timeout"))
-        .and_then(|answer| {
-            let kind = match answer.message.response_code() {
-                ResponseCode::NXDomain => "nxdomain",
-                ResponseCode::NoError => "ok",
-                ResponseCode::ServFail => "resolver_servfail",
-                ResponseCode::Refused => "refused",
+        .map(|answer| {
+            let kind = match answer.message.rcode {
+                OptRcode::NXDOMAIN => "nxdomain",
+                OptRcode::NOERROR => "ok",
+                OptRcode::SERVFAIL => "resolver_servfail",
+                OptRcode::REFUSED => "refused",
                 _ => "other_rcode",
             };
-            let (reply, truncated) = request
-                .deliver(answer.bytes, &answer.message, answer.age, inbound == "udp")
-                .ok_or("invalid_response")?;
+            let (reply, truncated) =
+                request.deliver(answer.bytes, &answer.message, answer.age, inbound == "udp");
             if truncated {
                 self.metrics.dns_truncated.inc();
             }
-            Ok((reply, kind))
+            (reply, kind)
         });
         let (reply, kind) = result.unwrap_or_else(|kind| (request.servfail(), kind));
         self.record(inbound, kind, start);

@@ -159,7 +159,13 @@ pub fn upstream_server_name(
     } else {
         TargetAddr::parse_authority(upstream_address)?.host_str()
     };
-    ServerName::try_from(host.clone())
+    tls_server_name(&host)
+}
+
+/// RFC 6066 uses a DNS name without a trailing dot as the TLS server identity.
+pub(crate) fn tls_server_name(host: &str) -> Result<ServerName<'static>> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    ServerName::try_from(host.to_owned())
         .map_err(|_| Error::Tls(format!("invalid TLS SNI / server name '{host}'")))
 }
 

@@ -80,8 +80,9 @@ resolver = "{resolver}"
 }
 
 fn ask(name: &str, kind: RecordType) -> Message {
-    let mut query = Message::new();
-    query.set_id(0x1234).set_recursion_desired(true);
+    let mut query = Message::query();
+    query.metadata.id = 0x1234;
+    query.metadata.recursion_desired = true;
     query.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
     query
 }
@@ -96,8 +97,8 @@ async fn udp(addr: SocketAddr, msg: Message) -> Message {
         .unwrap()
         .unwrap();
     let reply = Message::from_vec(&buf[..len]).unwrap();
-    assert_eq!(reply.id(), msg.id());
-    assert_eq!(reply.query(), msg.query());
+    assert_eq!(reply.metadata.id, msg.metadata.id);
+    assert_eq!(reply.queries.first(), msg.queries.first());
     reply
 }
 
@@ -110,13 +111,14 @@ async fn tcp(addr: SocketAddr, msg: &Message) -> Message {
     let mut buf = vec![0; size.into()];
     stream.read_exact(&mut buf).await.unwrap();
     let reply = Message::from_vec(&buf).unwrap();
-    assert_eq!(reply.id(), msg.id());
+    assert_eq!(reply.metadata.id, msg.metadata.id);
     reply
 }
 
 #[derive(Default)]
 struct Observed {
     connections: AtomicUsize,
+    sni: std::sync::Mutex<Option<String>>,
     queries: AtomicUsize,
     entered: Notify,
     resume: Notify,
@@ -125,26 +127,28 @@ struct Observed {
 impl Observed {
     async fn reply(&self, mut msg: Message) -> Message {
         self.queries.fetch_add(1, Ordering::SeqCst);
-        let question = msg.query().unwrap().clone();
-        let name = question.name().to_ascii();
+        let question = msg.queries.first().unwrap().clone();
+        let name = question.name.to_ascii();
         if name == "wait.test." {
             self.entered.notify_one();
             self.resume.notified().await;
         }
-        msg.set_message_type(MessageType::Response)
-            .set_recursion_available(true);
+        msg.metadata.message_type = MessageType::Response;
+        msg.metadata.recursion_available = true;
         if name == "missing.test." {
-            msg.set_response_code(ResponseCode::NXDomain);
+            msg.metadata.response_code = ResponseCode::NXDomain;
         } else {
-            let data = match question.query_type() {
-                RecordType::TXT => RData::TXT(TXT::new(vec!["z".repeat(220); 8])),
+            let data = match question.query_type {
+                RecordType::TXT => {
+                    RData::TXT(TXT::try_new(std::iter::repeat_n(vec![b'z'; 220], 8)).unwrap())
+                }
                 RecordType::AAAA => RData::AAAA(AAAA("2001:db8::1".parse().unwrap())),
                 _ => RData::A(A::new(192, 0, 2, 1)),
             };
-            msg.add_answer(Record::from_rdata(question.name().clone(), 60, data));
+            msg.add_answer(Record::from_rdata(question.name.clone(), 60, data));
         }
         if name == "mismatch.test." {
-            msg.set_id(msg.id() ^ 1);
+            msg.metadata.id ^= 1;
         }
         msg
     }
@@ -166,7 +170,7 @@ async fn tcp_resolver() -> (String, Arc<Observed>) {
                         return;
                     }
                     let msg = Message::from_vec(&buf).unwrap();
-                    let early_eof = msg.query().unwrap().name().to_ascii() == "eof.test.";
+                    let early_eof = msg.queries.first().unwrap().name.to_ascii() == "eof.test.";
                     let data = state.reply(msg).await.to_vec().unwrap();
                     let len = (data.len() as u16).to_be_bytes();
                     if stream.write_all(&len[..1]).await.is_err() {
@@ -189,6 +193,10 @@ async fn tcp_resolver() -> (String, Arc<Observed>) {
 }
 
 async fn doh_resolver(pki: &TestPki, bind: &str) -> (String, Arc<Observed>) {
+    doh_fixture(pki, bind, false).await
+}
+
+async fn doh_fixture(pki: &TestPki, bind: &str, stall_first: bool) -> (String, Arc<Observed>) {
     let tls = build_server_tls_config(
         &ServerTlsConfig {
             cert: pki.server_cert_path.clone(),
@@ -208,14 +216,23 @@ async fn doh_resolver(pki: &TestPki, bind: &str) -> (String, Arc<Observed>) {
     let state = seen.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let first = state.connections.fetch_add(1, Ordering::SeqCst) == 0;
+            let stall = stall_first && first;
             let acceptor = acceptor.clone();
             let state = state.clone();
             tokio::spawn(async move {
                 let Ok(io) = acceptor.accept(stream).await else {
                     return;
                 };
-                let mut conn = h2::server::handshake(io).await.unwrap();
-                state.connections.fetch_add(1, Ordering::SeqCst);
+                *state.sni.lock().unwrap() = io.get_ref().1.server_name().map(str::to_owned);
+                if stall {
+                    state.entered.notify_one();
+                    state.resume.notified().await;
+                    return;
+                }
+                let Ok(mut conn) = h2::server::handshake(io).await else {
+                    return;
+                };
                 while let Some(Ok((req, mut tx))) = conn.accept().await {
                     let state = state.clone();
                     tokio::spawn(async move {
@@ -233,8 +250,8 @@ async fn doh_resolver(pki: &TestPki, bind: &str) -> (String, Arc<Observed>) {
                             buf.extend_from_slice(&chunk);
                         }
                         let query = Message::from_vec(&buf).unwrap();
-                        assert_eq!(query.id(), 0);
-                        let name = query.query().unwrap().name().to_ascii();
+                        assert_eq!(query.metadata.id, 0);
+                        let name = query.queries.first().unwrap().name.to_ascii();
                         let reply = state.reply(query).await;
                         let media = if name == "media.test." {
                             "text/html"
@@ -272,7 +289,7 @@ async fn tcp_resolver_truncation_reuse_and_failures() {
     let client = client(&cfg, &resolver, "", Path::new(".")).await;
     let addr = client.dns_addr.unwrap();
     let a = udp(addr, ask("a.test.", RecordType::A)).await;
-    assert_eq!(a.answers()[0].ttl(), 60);
+    assert_eq!(a.answers[0].ttl, 60);
     assert_eq!(
         proxy.registry.list_active()[0].target,
         resolver.strip_prefix("tcp://").unwrap()
@@ -280,30 +297,34 @@ async fn tcp_resolver_truncation_reuse_and_failures() {
     assert_eq!(
         udp(addr, ask("missing.test.", RecordType::AAAA))
             .await
-            .response_code(),
+            .metadata
+            .response_code,
         ResponseCode::NXDomain
     );
     let large = ask("large.test.", RecordType::TXT);
     let short = udp(addr, large.clone()).await;
-    assert!(short.truncated());
+    assert!(short.metadata.truncation);
     assert!(short.to_vec().unwrap().len() <= 512);
     let mut large_edns = large.clone();
     large_edns.set_edns(Edns::new().set_max_payload(4096).clone());
     let short = udp(addr, large_edns).await;
-    assert!(short.truncated() && short.to_vec().unwrap().len() <= 1232);
+    assert!(short.metadata.truncation && short.to_vec().unwrap().len() <= 1232);
     let full = tcp(addr, &large).await;
-    assert!(!full.truncated() && full.to_vec().unwrap().len() > 1232);
+    assert!(!full.metadata.truncation && full.to_vec().unwrap().len() > 1232);
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
     for name in ["mismatch.test.", "eof.test."] {
         assert_eq!(
-            udp(addr, ask(name, RecordType::A)).await.response_code(),
+            udp(addr, ask(name, RecordType::A))
+                .await
+                .metadata
+                .response_code,
             ResponseCode::ServFail
         );
     }
     assert_eq!(
         udp(addr, ask("again.test.", RecordType::AAAA))
             .await
-            .answers()[0]
+            .answers[0]
             .record_type(),
         RecordType::AAAA
     );
@@ -323,7 +344,8 @@ async fn tcp_resolver_truncation_reuse_and_failures() {
     assert_eq!(
         udp(denied.dns_addr.unwrap(), ask("a.test.", RecordType::A))
             .await
-            .response_code(),
+            .metadata
+            .response_code,
         ResponseCode::ServFail
     );
     assert_eq!(seen.queries.load(Ordering::SeqCst), before);
@@ -351,13 +373,10 @@ async fn doh_multiplexing_age_and_protocol_errors() {
         .to_string();
     assert_eq!(proxy.registry.list_active()[0].target, authority);
     let quick = udp(addr, ask("fast.test.", RecordType::AAAA)).await;
-    assert_eq!(quick.answers()[0].ttl(), 48);
-    assert_eq!(quick.answers()[0].record_type(), RecordType::AAAA);
+    assert_eq!(quick.answers[0].ttl, 48);
+    assert_eq!(quick.answers[0].record_type(), RecordType::AAAA);
     seen.resume.notify_one();
-    assert_eq!(
-        wait.await.unwrap().answers()[0].record_type(),
-        RecordType::A
-    );
+    assert_eq!(wait.await.unwrap().answers[0].record_type(), RecordType::A);
     for name in [
         "media.test.",
         "status.test.",
@@ -365,14 +384,18 @@ async fn doh_multiplexing_age_and_protocol_errors() {
         "oversize.test.",
     ] {
         assert_eq!(
-            udp(addr, ask(name, RecordType::A)).await.response_code(),
+            udp(addr, ask(name, RecordType::A))
+                .await
+                .metadata
+                .response_code,
             ResponseCode::ServFail
         );
     }
     assert_eq!(
         udp(addr, ask("missing.test.", RecordType::A))
             .await
-            .response_code(),
+            .metadata
+            .response_code,
         ResponseCode::NXDomain
     );
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
@@ -381,7 +404,8 @@ async fn doh_multiplexing_age_and_protocol_errors() {
     assert_eq!(
         udp(untrusted.dns_addr.unwrap(), ask("tls.test.", RecordType::A))
             .await
-            .response_code(),
+            .metadata
+            .response_code,
         ResponseCode::ServFail
     );
     assert!(
@@ -397,7 +421,8 @@ async fn doh_multiplexing_age_and_protocol_errors() {
     assert_eq!(
         udp(mismatch.dns_addr.unwrap(), ask("tls.test.", RecordType::A))
             .await
-            .response_code(),
+            .metadata
+            .response_code,
         ResponseCode::ServFail
     );
     assert!(
@@ -437,7 +462,8 @@ async fn reload_drains_inflight_and_keeps_last_good_pool() {
     assert_eq!(
         udp(addr, ask("new.test.", RecordType::A))
             .await
-            .response_code(),
+            .metadata
+            .response_code,
         ResponseCode::NoError
     );
     assert_eq!(
@@ -445,13 +471,17 @@ async fn reload_drains_inflight_and_keeps_last_good_pool() {
         1
     );
     seen.resume.notify_one();
-    assert_eq!(wait.await.unwrap().response_code(), ResponseCode::NoError);
+    assert_eq!(
+        wait.await.unwrap().metadata.response_code,
+        ResponseCode::NoError
+    );
     std::fs::write(&path, "broken toml").unwrap();
     assert!(client.reloader.reload("test").await.is_err());
     assert_eq!(
         udp(addr, ask("again.test.", RecordType::A))
             .await
-            .response_code(),
+            .metadata
+            .response_code,
         ResponseCode::NoError
     );
     assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
@@ -480,15 +510,19 @@ async fn overload_timeout_and_late_answer() {
     assert_eq!(
         udp(addr, ask("busy.test.", RecordType::A))
             .await
-            .response_code(),
+            .metadata
+            .response_code,
         ResponseCode::ServFail
     );
-    assert_eq!(wait.await.unwrap().response_code(), ResponseCode::ServFail);
+    assert_eq!(
+        wait.await.unwrap().metadata.response_code,
+        ResponseCode::ServFail
+    );
     seen.resume.notify_one();
     assert_eq!(
         udp(addr, ask("next.test.", RecordType::A))
             .await
-            .answers()
+            .answers
             .len(),
         1
     );
@@ -530,7 +564,7 @@ timeout = "500ms"
         client.dns_addr.unwrap().port(),
     );
     let query = ask("address.test.", RecordType::A);
-    assert_eq!(udp(addr, query.clone()).await.answers().len(), 1);
+    assert_eq!(udp(addr, query.clone()).await.answers.len(), 1);
     let denied = UdpSocket::bind("127.0.0.2:0").await.unwrap();
     denied
         .send_to(&query.to_vec().unwrap(), addr)
@@ -560,7 +594,7 @@ timeout = "500ms"
             .unwrap(),
         0
     );
-    assert_eq!(tcp(addr, &query).await.answers().len(), 1);
+    assert_eq!(tcp(addr, &query).await.answers.len(), 1);
     client.shutdown().await;
     proxy.shutdown().await;
 }
@@ -630,20 +664,152 @@ async fn cancelled_doh_stream_preserves_session() {
     assert_eq!(
         udp(addr, ask("live.test.", RecordType::A))
             .await
-            .answers()
+            .answers
             .len(),
         1
     );
-    assert_eq!(slow.await.unwrap().response_code(), ResponseCode::ServFail);
+    assert_eq!(
+        slow.await.unwrap().metadata.response_code,
+        ResponseCode::ServFail
+    );
     seen.resume.notify_one();
     assert_eq!(
         udp(addr, ask("next.test.", RecordType::AAAA))
             .await
-            .answers()
+            .answers
             .len(),
         1
     );
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
     client.shutdown().await;
     proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_primary_leaves_query_time_for_backup_proxy() {
+    let backup = proxy().await;
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxies = format!(
+        r#"
+[[upstreams]]
+name = "slow-primary"
+address = "{}"
+protocol = "http1"
+{}"#,
+        primary.local_addr().unwrap(),
+        upstream(&backup)
+    );
+    let (endpoint, seen) = tcp_resolver().await;
+    let client = client(&proxies, &endpoint, "timeout = '1200ms'", Path::new(".")).await;
+    let response = udp(
+        client.dns_addr.unwrap(),
+        ask("failover.test.", RecordType::A),
+    )
+    .await;
+    assert_eq!(response.answers.len(), 1);
+    let proxies = client.reloader.current().snapshots();
+    assert_eq!(proxies[0].total_err, 1);
+    assert_eq!(proxies[1].total_ok, 1);
+    assert_eq!(seen.queries.load(Ordering::SeqCst), 1);
+    client.shutdown().await;
+    backup.shutdown().await;
+}
+
+#[tokio::test]
+async fn sole_proxy_timeout_counts_as_a_failed_connection() {
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!(
+        r#"
+[[upstreams]]
+name = "slow"
+address = "{}"
+protocol = "http1"
+"#,
+        primary.local_addr().unwrap()
+    );
+    let client = client(
+        &upstream,
+        "tcp://192.0.2.53",
+        "timeout = '200ms'",
+        Path::new("."),
+    )
+    .await;
+    let reply = udp(
+        client.dns_addr.unwrap(),
+        ask("timeout.test.", RecordType::A),
+    )
+    .await;
+    assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+    assert_eq!(client.reloader.current().snapshots()[0].total_err, 1);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn doh_recovers_after_stalled_preface_and_preserves_absolute_name() {
+    use tokio::io::{AsyncBufReadExt, BufReader, copy_bidirectional};
+
+    let pki = TestPki::generate();
+    let (endpoint, seen) = doh_fixture(&pki, "127.0.0.1:0", true).await;
+    let resolver = endpoint
+        .parse::<http::Uri>()
+        .unwrap()
+        .authority()
+        .unwrap()
+        .as_str()
+        .parse::<SocketAddr>()
+        .unwrap();
+    let endpoint = endpoint.replace("127.0.0.1", "localhost.");
+    // The test proxy maps the absolute name to the fixture without using the host's DNS.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!(
+        r#"
+[[upstreams]]
+name = "test"
+address = "{}"
+protocol = "http1"
+"#,
+        proxy.local_addr().unwrap()
+    );
+    let connections = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = proxy.accept().await.unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            let first_line = lines.next_line().await.unwrap().unwrap();
+            assert_eq!(
+                first_line,
+                format!("CONNECT localhost.:{} HTTP/1.1", resolver.port())
+            );
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let mut stream = lines.into_inner().into_inner();
+            let mut target = TcpStream::connect(resolver).await.unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            tokio::spawn(async move {
+                let _ = copy_bidirectional(&mut stream, &mut target).await;
+            });
+        }
+    });
+    let client = client(
+        &upstream,
+        &endpoint,
+        "timeout = '900ms'\nca_cert = 'ca.pem'",
+        pki._dir.path(),
+    )
+    .await;
+    let addr = client.dns_addr.unwrap();
+    let first = tokio::spawn(udp(addr, ask("first.test.", RecordType::A)));
+    timeout(Duration::from_secs(3), seen.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        first.await.unwrap().metadata.response_code,
+        ResponseCode::ServFail
+    );
+    let next = udp(addr, ask("second.test.", RecordType::AAAA)).await;
+    assert_eq!(next.answers[0].record_type(), RecordType::AAAA);
+    assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(seen.queries.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.sni.lock().unwrap().as_deref(), Some("localhost"));
+    connections.await.unwrap();
+    seen.resume.notify_one();
+    client.shutdown().await;
 }

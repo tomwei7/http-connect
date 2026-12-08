@@ -417,7 +417,7 @@ pub fn parse_http_probe_url(raw: &str) -> Result<ParsedProbeUrl> {
 
     if is_https {
         let sni_host = target.host_str();
-        rustls::pki_types::ServerName::try_from(sni_host.clone()).map_err(|_| {
+        crate::transport::tls::tls_server_name(&sni_host).map_err(|_| {
             Error::Config(format!(
                 "invalid TLS server name '{sni_host}' in https health_check.url"
             ))
