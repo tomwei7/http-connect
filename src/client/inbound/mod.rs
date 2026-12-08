@@ -1,10 +1,12 @@
+pub(super) mod http_proxy;
 pub mod redirect;
 pub mod tproxy;
 
 use crate::client::config::{InboundConfig, InboundMode};
 use crate::error::{Error, Result};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 /// A transparent-proxied TCP connection accepted by either `REDIRECT` or `TPROXY`.
 #[derive(Debug)]
@@ -14,8 +16,35 @@ pub struct AcceptedInbound {
     pub orig_dst: SocketAddr,
 }
 
-/// Unified Linux transparent proxy inbound listener.
+pub(super) enum InboundConnection {
+    Transparent(AcceptedInbound),
+    Http(TcpStream, SocketAddr),
+}
+
+fn bind_tcp_listener(cfg: &InboundConfig) -> Result<TcpListener> {
+    let domain = match cfg.listen {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    if cfg.reuse_port {
+        socket.set_reuse_port(true)?;
+    }
+    if cfg.listen.is_ipv6() {
+        socket.set_only_v6(cfg.ipv6_only)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&cfg.listen.into())?;
+    socket.listen(1024)?;
+
+    let std_listener: std::net::TcpListener = socket.into();
+    Ok(TcpListener::from_std(std_listener)?)
+}
+
+/// Client TCP listener.
 pub enum InboundListener {
+    Http(TcpListener, SocketAddr),
     Redirect(redirect::RedirectListener),
     Tproxy(tproxy::TproxyListener),
 }
@@ -23,6 +52,11 @@ pub enum InboundListener {
 impl InboundListener {
     pub fn bind(cfg: &InboundConfig) -> Result<Self> {
         match cfg.mode {
+            InboundMode::Http => {
+                let listener = bind_tcp_listener(cfg)?;
+                let addr = listener.local_addr()?;
+                Ok(Self::Http(listener, addr))
+            }
             InboundMode::Redirect => Ok(Self::Redirect(redirect::RedirectListener::bind(cfg)?)),
             InboundMode::Tproxy => Ok(Self::Tproxy(tproxy::TproxyListener::bind(cfg)?)),
         }
@@ -30,6 +64,7 @@ impl InboundListener {
 
     pub fn local_addr(&self) -> SocketAddr {
         match self {
+            Self::Http(_, addr) => *addr,
             Self::Redirect(l) => l.local_addr(),
             Self::Tproxy(l) => l.local_addr(),
         }
@@ -37,15 +72,30 @@ impl InboundListener {
 
     pub fn mode(&self) -> InboundMode {
         match self {
+            Self::Http(..) => InboundMode::Http,
             Self::Redirect(_) => InboundMode::Redirect,
             Self::Tproxy(_) => InboundMode::Tproxy,
         }
     }
 
+    /// Accepts a transparent connection with its kernel-provided destination.
     pub async fn accept(&self) -> Result<AcceptedInbound> {
         match self {
             Self::Redirect(l) => l.accept().await,
             Self::Tproxy(l) => l.accept().await,
+            Self::Http(..) => Err(Error::Config(
+                "HTTP inbounds have per-request destinations".into(),
+            )),
+        }
+    }
+
+    pub(super) async fn accept_connection(&self) -> Result<InboundConnection> {
+        match self {
+            Self::Http(listener, _) => {
+                let (stream, peer) = listener.accept().await?;
+                Ok(InboundConnection::Http(stream, peer))
+            }
+            _ => self.accept().await.map(InboundConnection::Transparent),
         }
     }
 }

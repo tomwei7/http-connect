@@ -12,6 +12,7 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliInboundMode {
+    Http,
     Redirect,
     Tproxy,
 }
@@ -19,6 +20,7 @@ pub enum CliInboundMode {
 impl From<CliInboundMode> for InboundMode {
     fn from(m: CliInboundMode) -> Self {
         match m {
+            CliInboundMode::Http => InboundMode::Http,
             CliInboundMode::Redirect => InboundMode::Redirect,
             CliInboundMode::Tproxy => InboundMode::Tproxy,
         }

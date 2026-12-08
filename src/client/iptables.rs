@@ -94,7 +94,7 @@ pub fn build_plan(cfg: &IptablesConfig, inbounds: &[InboundConfig]) -> Result<Ip
     let mut v6_tproxy: Option<SocketAddr> = None;
 
     for inbound in inbounds {
-        if inbound.listen.port() == 0 {
+        if inbound.mode != InboundMode::Http && inbound.listen.port() == 0 {
             return Err(Error::Iptables(format!(
                 "inbound '{}' cannot use ephemeral port 0 when automatic iptables is enabled",
                 inbound.name
@@ -111,6 +111,7 @@ pub fn build_plan(cfg: &IptablesConfig, inbounds: &[InboundConfig]) -> Result<Ip
         }
 
         match (inbound.mode, inbound.listen) {
+            (InboundMode::Http, _) => continue,
             (InboundMode::Redirect, addr @ SocketAddr::V4(_)) => {
                 if v4_redirect.is_none() {
                     v4_redirect = Some(addr);
@@ -620,7 +621,7 @@ pub struct IptablesGuard {
 
 impl IptablesGuard {
     pub fn install(cfg: &IptablesConfig, inbounds: &[InboundConfig]) -> Result<Option<Self>> {
-        if !cfg.enabled {
+        if !cfg.enabled || inbounds.iter().all(|i| i.mode == InboundMode::Http) {
             return Ok(None);
         }
         let plan = build_plan(cfg, inbounds)?;
