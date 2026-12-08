@@ -1156,6 +1156,7 @@ enabled = true
 path = "{}"
 [audit.http]
 enabled = true
+include_path = true
 [[inbounds]]
 name = "proxy"
 mode = "http"
@@ -1197,15 +1198,24 @@ address = "127.0.0.1:1"
     assert_eq!(request["status_code"], 400);
     assert_eq!(request["status_source"], "proxy");
     assert_eq!(request["reason"], "invalid_request");
-    assert!(request["request_id"].is_u64() && request.get("path").is_none());
+    assert!(request["request_id"].is_string() && request.get("path").is_none());
     client.shutdown().await;
+    let next = ClientRuntime::start(ClientConfig::parse_and_resolve(&cfg, dir.path()).unwrap())
+        .await
+        .unwrap();
+    let (status, _) = http_request(next.bound_inbounds[0].1, "GET", "/local", None).await;
+    assert_eq!(status, 400);
+    next.shutdown().await;
     let jsonl = std::fs::read_to_string(log).unwrap();
     assert!(!jsonl.contains("hidden-token") && !jsonl.contains("private=1"));
     let saved: Vec<serde_json::Value> = jsonl
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    assert_eq!(saved.len(), 3);
     assert_eq!(&saved[0], request);
+    assert!(saved[2]["request_id"].is_string());
+    assert_ne!(saved[2]["request_id"], saved[0]["request_id"]);
     assert_eq!(saved[1]["event"], "test_marker");
     assert!(saved[1].get("request_id").is_none());
 }

@@ -34,6 +34,17 @@ pub(super) struct QueryContext<'a> {
 }
 
 impl QueryContext<'_> {
+    async fn connect(
+        &mut self,
+        manager: &UpstreamManager,
+        target: &crate::target::TargetAddr,
+    ) -> Exchange<ConnectedTunnel> {
+        manager
+            .connect_with_deadline(target, Some(self.deadline), |name| self.via(name))
+            .await
+            .map_err(connect_error)
+    }
+
     fn via(&mut self, upstream: &str) {
         if let Some(audit) = self.audit.as_mut() {
             audit.event().upstream = Some(upstream.to_owned());
@@ -159,17 +170,19 @@ impl Resolver {
             })
         };
         let mut conn = match idle {
-            Some(conn) => conn,
-            None => manager
-                .connect_with_deadline(&self.endpoint.target, Some(ctx.deadline))
-                .await
-                .map_err(connect_error)?,
+            Some(conn) => {
+                ctx.via(&conn.upstream_name);
+                conn
+            }
+            None => ctx.connect(manager, &self.endpoint.target).await?,
         };
-        ctx.via(&conn.upstream_name);
         write_frame(&mut conn.stream, data)
             .await
             .map_err(|_| "io")?;
-        let bytes = read_frame(&mut conn.stream).await.map_err(|_| "io")?;
+        let bytes = read_frame(&mut conn.stream)
+            .await
+            .map_err(|_| "io")?
+            .ok_or("io")?;
         let message = req.validate(&bytes, req.id, 0).ok_or("invalid_response")?;
         pool.tcp_idle.lock().unwrap().push((Instant::now(), conn));
         Ok(Answer {
@@ -184,11 +197,7 @@ impl Resolver {
         manager: &UpstreamManager,
         ctx: &mut QueryContext<'_>,
     ) -> Exchange<Arc<Session>> {
-        let tunnel = manager
-            .connect_with_deadline(&self.endpoint.target, Some(ctx.deadline))
-            .await
-            .map_err(connect_error)?;
-        ctx.via(&tunnel.upstream_name);
+        let tunnel = ctx.connect(manager, &self.endpoint.target).await?;
         let name = tls_server_name(&self.endpoint.target.host_str()).map_err(|_| "tls")?;
         let tls = tokio_rustls::TlsConnector::from(self.tls.clone().expect("DoH TLS config"))
             .connect(name, tunnel.stream)

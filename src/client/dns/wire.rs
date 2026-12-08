@@ -9,8 +9,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAX_MESSAGE: usize = u16::MAX as usize;
 const UDP_CEILING: u16 = 1232;
 
-pub async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
-    let size = input.read_u16().await?;
+pub async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0; 2];
+    let n = input.read(&mut header).await?;
+    if n == 0 {
+        return Ok(None); // Clean EOF between frames.
+    }
+    input.read_exact(&mut header[n..]).await?;
+    let size = u16::from_be_bytes(header);
     if size < 12 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -19,7 +25,7 @@ pub async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<
     }
     let mut body = vec![0; usize::from(size)];
     input.read_exact(&mut body).await?;
-    Ok(body)
+    Ok(Some(body))
 }
 
 pub async fn write_frame(output: &mut (impl AsyncWrite + Unpin), body: &[u8]) -> io::Result<()> {

@@ -390,29 +390,32 @@ async fn tcp_resolver_truncation_reuse_and_failures() {
     let _tcp = TcpListener::bind(addr).await.unwrap();
     let _udp = UdpSocket::bind(addr).await.unwrap();
 
-    let denied = self::client(
-        &cfg.replace("secret", "wrong"),
-        &resolver,
-        "",
-        Path::new("."),
-    )
-    .await;
-    let before = seen.queries.load(Ordering::SeqCst);
-    assert_eq!(
-        udp(denied.dns_addr.unwrap(), ask("a.test.", RecordType::A))
-            .await
-            .metadata
-            .response_code,
-        ResponseCode::ServFail
-    );
-    assert_eq!(seen.queries.load(Ordering::SeqCst), before);
-    assert!(
-        denied
+    for endpoint in [resolver.as_str(), "https://127.0.0.1/dns-query"] {
+        let denied = self::client(
+            &cfg.replace("secret", "wrong"),
+            endpoint,
+            "[audit.dns]\nenabled=true",
+            Path::new("."),
+        )
+        .await;
+        let before = seen.queries.load(Ordering::SeqCst);
+        assert_eq!(
+            udp(denied.dns_addr.unwrap(), ask("a.test.", RecordType::A))
+                .await
+                .metadata
+                .response_code,
+            ResponseCode::ServFail
+        );
+        assert_eq!(seen.queries.load(Ordering::SeqCst), before);
+        let event = denied
             .audit
-            .recent_filtered(10, Some("dns_query"))
-            .is_empty()
-    );
-    denied.shutdown().await;
+            .recent_filtered(1, Some("dns_query"))
+            .pop()
+            .unwrap();
+        assert_eq!(event.upstream.as_deref(), Some("test"));
+        assert_eq!(event.reason, Some("connect"));
+        denied.shutdown().await;
+    }
     proxy.shutdown().await;
 }
 
@@ -493,6 +496,12 @@ async fn doh_multiplexing_age_and_protocol_errors() {
             .metrics
             .encode_openmetrics()
             .contains("result=\"tls\"")
+    );
+    assert!(
+        untrusted
+            .audit
+            .recent_filtered(1, Some("dns_query"))
+            .is_empty()
     );
     untrusted.shutdown().await;
 

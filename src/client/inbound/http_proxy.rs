@@ -46,16 +46,13 @@ pub(in crate::client) async fn serve(
             let mut audit = flow.audit.http.enabled.then(|| {
                 let mut event = AuditEvent::new("client", "http_request", "cancelled");
                 flow.request_id = Some(flow.audit.next_request_id());
-                event.request_id = flow.request_id;
+                event.request_id.clone_from(&flow.request_id);
                 event.client_addr = Some(flow.peer_addr.to_string());
                 event.inbound = Some(flow.inbound.name.clone());
                 event.mode = Some("http".into());
                 event.http = Some(Box::new(HttpRequestFields {
                     method: req.method().to_string(),
-                    path: (flow.audit.http.include_path
-                        && !connect
-                        && req.uri().path().starts_with('/'))
-                    .then(|| req.uri().path().to_owned()),
+                    path: None,
                     status_source: None,
                 }));
                 PendingAudit::new(&flow.audit, started, event)
@@ -220,7 +217,11 @@ async fn forward(
     };
     let parsed_target = TargetAddr::parse_authority(&destination);
     if let (Some(audit), Ok(target)) = (audit.as_mut(), &parsed_target) {
-        audit.event().target = Some(target.to_authority());
+        let event = audit.event();
+        event.target = Some(target.to_authority());
+        if !connect && flow.audit.http.include_path {
+            event.http.as_mut().unwrap().path = Some(uri.path().to_owned());
+        }
     }
     if !connect && req.headers().contains_key(header::UPGRADE) {
         return Err(StatusCode::NOT_IMPLEMENTED.into());
@@ -240,14 +241,13 @@ async fn forward(
         let tunnel = connect_origin(&flow, &target, started, audit).await?;
         let upgrade = hyper::upgrade::on(&mut req);
         tasks.spawn(async move {
-            let upgraded = tokio::select! {
-                _ = flow.cancel.cancelled() => return,
-                result = upgrade => result,
+            let downstream = async {
+                upgrade
+                    .await
+                    .map(TokioIo::new)
+                    .map_err(|e| Error::Http1(format!("CONNECT upgrade failed: {e}")))
             };
-            if let Ok(stream) = upgraded {
-                flow.relay(TokioIo::new(stream), target, tunnel, started)
-                    .await;
-            }
+            flow.relay(downstream, target, tunnel, started).await;
         });
         return Ok(empty_response(StatusCode::OK));
     }
