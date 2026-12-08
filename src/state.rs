@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -65,6 +65,8 @@ pub struct ConnRegistry {
     next_id: AtomicU64,
     started_at: Instant,
     active: DashMap<u64, ActiveConnEntry>,
+    active_count: AtomicUsize,
+    max_active_conns: AtomicUsize,
     total_conns: AtomicU64,
     total_tx: Arc<AtomicU64>,
     total_rx: Arc<AtomicU64>,
@@ -83,6 +85,8 @@ impl ConnRegistry {
             next_id: AtomicU64::new(1),
             started_at: Instant::now(),
             active: DashMap::new(),
+            active_count: AtomicUsize::new(0),
+            max_active_conns: AtomicUsize::new(0),
             total_conns: AtomicU64::new(0),
             total_tx: Arc::new(AtomicU64::new(0)),
             total_rx: Arc::new(AtomicU64::new(0)),
@@ -95,7 +99,11 @@ impl ConnRegistry {
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.len()
+        self.active_count.load(Ordering::Relaxed)
+    }
+
+    pub fn max_active_connections(&self) -> usize {
+        self.max_active_conns.load(Ordering::Relaxed)
     }
 
     pub fn total_connections(&self) -> u64 {
@@ -162,12 +170,16 @@ impl ConnRegistry {
                 cancel: cancel.clone(),
             },
         );
+        let cur = self.active_count.fetch_add(1, Ordering::Relaxed) + 1;
+        self.max_active_conns.fetch_max(cur, Ordering::Relaxed);
 
         (id, counters, cancel)
     }
 
     pub fn unregister(&self, id: u64) {
-        self.active.remove(&id);
+        if self.active.remove(&id).is_some() {
+            self.active_count.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Terminates an active connection by ID (e.g. from the Web Dashboard).
@@ -255,5 +267,56 @@ impl ConnRegistry {
             .ok()
             .and_then(|g| g.back().map(|s| (s.tx_bps, s.rx_bps)))
             .unwrap_or((0, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_meta(id: usize) -> NewConnMeta {
+        NewConnMeta {
+            inbound: "in1".into(),
+            mode: "http".into(),
+            client_addr: format!("127.0.0.1:{}", 10000 + id),
+            orig_dst: None,
+            sniffed_host: None,
+            target: "example.com:443".into(),
+            upstream: Some("u1".into()),
+            username: None,
+            protocol: "http2".into(),
+        }
+    }
+
+    #[test]
+    fn tracks_concurrent_peak_and_ignores_duplicate_unregister() {
+        let reg = ConnRegistry::new();
+        let cancel = CancellationToken::new();
+
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let (id, _, _) = reg.register(dummy_meta(i), &cancel, None, None);
+            ids.push(id);
+        }
+        assert_eq!(reg.active_count(), 5);
+        assert_eq!(reg.max_active_connections(), 5);
+
+        for id in &ids {
+            reg.unregister(*id);
+        }
+        // Duplicate unregister must not underflow active_count.
+        reg.unregister(ids[0]);
+        assert_eq!(reg.active_count(), 0);
+        assert_eq!(reg.max_active_connections(), 5);
+        assert_eq!(reg.total_connections(), 5);
+
+        // Register 2 more -> peak stays 5.
+        let (a, _, _) = reg.register(dummy_meta(10), &cancel, None, None);
+        let (b, _, _) = reg.register(dummy_meta(11), &cancel, None, None);
+        assert_eq!(reg.active_count(), 2);
+        assert_eq!(reg.max_active_connections(), 5);
+        reg.unregister(a);
+        reg.unregister(b);
+        assert_eq!(reg.active_count(), 0);
     }
 }

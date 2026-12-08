@@ -23,7 +23,6 @@ use tokio_stream::wrappers::IntervalStream;
 use tokio_util::sync::CancellationToken;
 
 const DASHBOARD_HTML: &str = include_str!("../../assets/dashboard.html");
-const PICO_CSS: &str = include_str!("../../assets/vendor/pico.min.css");
 
 /// Shared state for the management HTTP server (Web Dashboard, REST/SSE API, Prometheus `/metrics`).
 #[derive(Clone)]
@@ -44,6 +43,8 @@ pub struct OverviewResponse {
     pub role: &'static str,
     pub uptime_secs: u64,
     pub active_connections: usize,
+    pub max_active_connections: usize,
+    pub backend_max_active_connections: Option<usize>,
     pub total_connections: u64,
     pub total_tx: u64,
     pub total_rx: u64,
@@ -53,6 +54,7 @@ pub struct OverviewResponse {
     pub audit_write_errors: u64,
     pub audit_rotation_errors: u64,
     pub listeners: Vec<String>,
+    pub routing_strategy: Option<&'static str>,
     pub reload: Option<ReloadStatus>,
     pub rate_history: Vec<RateSample>,
 }
@@ -85,9 +87,7 @@ pub fn build_router(state: AdminState) -> Router {
         .route("/api/events", get(api_events));
 
     if state.dashboard_enabled {
-        router = router
-            .route("/", get(dashboard_index))
-            .route("/assets/pico.min.css", get(dashboard_pico_css));
+        router = router.route("/", get(dashboard_index));
     }
     if state.metrics_enabled {
         router = router.route("/metrics", get(prometheus_metrics));
@@ -155,10 +155,13 @@ fn check_auth(state: &AdminState, headers: &HeaderMap) -> std::result::Result<()
 
 fn make_overview(state: &AdminState) -> OverviewResponse {
     let (tx_bps, rx_bps) = state.registry.latest_rate();
+    let current_mgr = state.reloader.as_ref().map(|r| r.current());
     OverviewResponse {
         role: state.role,
         uptime_secs: state.registry.uptime_secs(),
         active_connections: state.registry.active_count(),
+        max_active_connections: state.registry.max_active_connections(),
+        backend_max_active_connections: current_mgr.as_ref().map(|m| m.max_active_connections()),
         total_connections: state.registry.total_connections(),
         total_tx: state.registry.total_tx(),
         total_rx: state.registry.total_rx(),
@@ -168,6 +171,7 @@ fn make_overview(state: &AdminState) -> OverviewResponse {
         audit_write_errors: state.audit.write_errors(),
         audit_rotation_errors: state.audit.rotation_errors(),
         listeners: state.listeners.clone(),
+        routing_strategy: current_mgr.as_ref().map(|m| m.routing().strategy.as_str()),
         reload: state.reloader.as_ref().map(|r| r.status()),
         rate_history: state.registry.rate_history(),
     }
@@ -179,17 +183,6 @@ async fn healthz() -> impl IntoResponse {
 
 async fn dashboard_index() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
-}
-
-async fn dashboard_pico_css() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        PICO_CSS,
-    )
 }
 
 async fn prometheus_metrics(State(state): State<AdminState>) -> impl IntoResponse {

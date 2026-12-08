@@ -349,6 +349,9 @@ pub fn spawn_health_checks(
                     Some(epoch) => u.clear_passive_circuit_breaker(epoch),
                     None => false,
                 };
+                if transition != ProbeOutcomeTransition::None {
+                    u.sync_health_status();
+                }
 
                 let now_healthy = u.is_healthy();
                 metrics.set_upstream_health(upstream_name.clone(), now_healthy);
