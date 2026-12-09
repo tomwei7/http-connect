@@ -1,6 +1,6 @@
 [package]
 name = "http-connect"
-version = "0.0.1"
+publish = false
 edition = "2024"
 description = "Linux transparent TCP proxy client (hc-client) and HTTP/1.x, HTTP/2, HTTP/3 CONNECT proxy server (hc-server)"
 license = "MIT OR Apache-2.0"

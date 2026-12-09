@@ -11,18 +11,14 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$out"
+version=$(./scripts/release.sh version)
 
 targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
 arches=(amd64 arm64)
 for i in "${!targets[@]}"; do
   target=${targets[i]}
   arch=${arches[i]}
-  archives=("$dist"/http-connect-v*-"$target".tar.gz)
-  if [[ ${#archives[@]} != 1 || ! -f ${archives[0]} ]]; then
-    echo "Expected exactly one release archive for $target in $dist" >&2
-    exit 1
-  fi
-  archive=${archives[0]##*/}
+  archive="http-connect-v${version}-${target}.tar.gz"
   (cd "$dist" && sha256sum -c "$archive.sha256")
   root=${archive%.tar.gz}
   mkdir -p "$work/context/$arch"
@@ -32,7 +28,6 @@ for i in "${!targets[@]}"; do
   done
 done
 
-version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
 revision=$(git rev-parse HEAD)
 source="https://github.com/${GITHUB_REPOSITORY:-tomwei7/http-connect}"
 for bin in hc-client hc-server; do
@@ -46,6 +41,7 @@ for bin in hc-client hc-server; do
     --label "org.opencontainers.image.source=$source" \
     --label "org.opencontainers.image.revision=$revision" \
     --label "org.opencontainers.image.version=$version" \
+    --annotation "index:org.opencontainers.image.version=$version" \
     --annotation "index:org.opencontainers.image.source=$source" \
     --annotation "index:org.opencontainers.image.revision=$revision" \
     "${annotations[@]}" --output "type=oci,dest=$out/$bin.tar" "$work/context"
@@ -60,6 +56,8 @@ for bin in hc-client hc-server; do
     container=$(docker create --platform "linux/$arch" "$tag" --version)
     docker cp "$container:/usr/local/bin/$bin" "$work/installed"
     cmp "$work/context/$arch/$bin" "$work/installed"
+    label=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$container")
+    [[ "$label" == "$version" ]]
     actual=$(docker start -a "$container")
     echo "linux/$arch: $actual"
     [[ "$actual" == "$bin $version" ]]

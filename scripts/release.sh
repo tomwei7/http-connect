@@ -28,23 +28,24 @@ usage() {
 Usage: scripts/release.sh <command>
 
 Commands:
-  package   Build release binaries (unless SKIP_BUILD=1) and create .tar.gz + .sha256 in DIST_DIR
-  tag       Recommended CI release flow: run CI checks, verify clean git tree and Cargo.toml
-            version, create annotated v<version> tag, and push it to trigger GitHub Actions
+  version   Print the version used for local builds and packages
+  package   Build versioned binaries and create .tar.gz + .sha256 in DIST_DIR
+  tag       Recommended CI release flow: run CI checks, verify clean git tree and version,
+            create annotated v<version> tag, and push it to trigger GitHub Actions
             multi-arch musl builds and GitHub Release publishing
   release   Local draft release flow: run CI checks, build & package locally, and create a
             DRAFT GitHub Release (or upload local assets to an existing release) via gh CLI
             without pushing a git tag (so it does not race with .github/workflows/release.yml)
 
 Environment variables:
-  VERSION       Override archive version for 'package' only (with or without leading 'v')
+  VERSION       SemVer (optional 'v' prefix); otherwise use the unique release tag at HEAD
   TARGET        Rust target triple (defaults to host triple from `rustc -vV`)
   DIST_DIR      Output directory for archives (default: dist)
   CARGO         Cargo executable (default: cargo)
   CARGO_FLAGS   Extra flags passed to cargo build
   DRY_RUN=1     Print git/gh mutation commands instead of executing them
   SKIP_CI=1     Skip `make ci` before tagging/releasing
-  SKIP_BUILD=1  Skip `cargo build` during `package` (reuse existing release binaries)
+  SKIP_BUILD=1  Reuse binaries if both report the requested version, otherwise build
   ALLOW_DIRTY=1 Allow tagging/releasing with uncommitted changes (not recommended)
 EOF
 }
@@ -54,38 +55,37 @@ die() {
   exit 1
 }
 
-read_crate_version() {
-  awk '
-    /^\[package\]/ { in_pkg = 1; next }
-    /^\[/          { in_pkg = 0 }
-    in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
-      if (match($0, /"[^"]+"/)) {
-        print substr($0, RSTART + 1, RLENGTH - 2)
-        exit
-      }
-    }
-  ' Cargo.toml
+is_semver() {
+  local LC_ALL=C
+  local number='(0|[1-9][0-9]*)' metadata='[0-9A-Za-z-]+'
+  # Numeric prerelease identifiers cannot have leading zeroes.
+  local pre="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+  local pattern="^${number}\.${number}\.${number}(-${pre}(\.${pre})*)?(\+${metadata}(\.${metadata})*)?$"
+  [[ "$1" =~ $pattern ]]
 }
 
 resolve_version() {
-  local allow_override="${1:-0}"
-  local crate_ver raw
-  crate_ver="$(read_crate_version)"
-  [[ -n "$crate_ver" ]] || die "failed to determine package version from Cargo.toml"
-
-  if [[ -n "${VERSION:-}" ]]; then
-    raw="${VERSION#v}"
-    if [[ "$allow_override" != "1" && "$raw" != "$crate_ver" ]]; then
-      die "VERSION (${raw}) does not match Cargo.toml version (${crate_ver}); bump Cargo.toml first"
-    fi
+  local mode=${1:-package} ver tag tags head dev_version="0.0.0-dev"
+  if [[ -n ${VERSION:-} ]]; then
+    ver=${VERSION#v}
+    is_semver "$ver" || die "invalid semantic version: '$VERSION'"
   else
-    raw="$crate_ver"
+    ver=""
+    if head=$(git rev-parse --short HEAD 2>/dev/null); then
+      dev_version+="+g$head"
+      tags=$(git tag --points-at "$head" --list 'v[0-9]*') || return 1
+      while IFS= read -r tag; do
+        is_semver "${tag#v}" || continue
+        [[ -z "$ver" ]] || die "multiple release tags at HEAD; select one with VERSION"
+        ver=${tag#v}
+      done <<< "$tags"
+    fi
+    if [[ -z "$ver" ]]; then
+      [[ "$mode" == package ]] || die "set VERSION for a new release or check out a release tag"
+      ver=$dev_version
+    fi
   fi
-
-  if [[ ! "$raw" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-    die "invalid semantic version: '$raw'"
-  fi
-  echo "$raw"
+  printf '%s\n' "$ver"
 }
 
 resolve_target() {
@@ -114,9 +114,20 @@ run_ci_if_enabled() {
   "${MAKE:-make}" ci CARGO="$CARGO" CARGO_FLAGS="$CARGO_FLAGS" CARGO_TARGET_DIR="$CARGO_TARGET_DIR"
 }
 
+# Check the staged copies so that the files we verify are the ones we archive.
+stage_matching_binaries() {
+  local bin_dir=$1 stage_dir=$2 version=$3 bin actual
+  for bin in "${BINS[@]}"; do
+    [[ -x "$bin_dir/$bin" ]] || return 1
+    install -m 755 "$bin_dir/$bin" "$stage_dir/$bin" || return 1
+    actual=$("$stage_dir/$bin" --version 2>/dev/null) || return 1
+    [[ "$actual" == "$bin $version" ]] || return 1
+  done
+}
+
 cmd_package() {
   local ver target_triple bin_dir archive_base stage_dir archive_path sha_path
-  ver="$(resolve_version 1)"
+  ver="$1"
   target_triple="$(resolve_target)"
   [[ -n "$target_triple" ]] || die "failed to determine Rust target triple"
 
@@ -126,7 +137,17 @@ cmd_package() {
     bin_dir="${CARGO_TARGET_DIR}/release"
   fi
 
-  if [[ "$SKIP_BUILD" != "1" ]]; then
+  archive_base="http-connect-v${ver}-${target_triple}"
+  STAGE_PARENT="$(mktemp -d)"
+  stage_dir="${STAGE_PARENT}/${archive_base}"
+  mkdir -p "$bin_dir" "$stage_dir/examples" "$DIST_DIR"
+  # Serialize packagers that share Cargo's output binaries for this target.
+  local lock_fd bin
+  exec {lock_fd}>"$bin_dir/.hc-package.lock"
+  flock "$lock_fd"
+  if [[ "$SKIP_BUILD" == "1" ]] && stage_matching_binaries "$bin_dir" "$stage_dir" "$ver"; then
+    echo "==> Reusing binaries reporting $ver"
+  else
     local -a cmd=("$CARGO" build --release --bins)
     if [[ -n "$TARGET" ]]; then
       cmd+=(--target "$TARGET")
@@ -137,22 +158,11 @@ cmd_package() {
       cmd+=("${extra_flags[@]}")
     fi
     echo "==> Building release binaries: ${cmd[*]}"
-    "${cmd[@]}"
+    HC_VERSION="$ver" "${cmd[@]}"
+    for bin in "${BINS[@]}"; do
+      install -m 755 "$bin_dir/$bin" "$stage_dir/$bin"
+    done
   fi
-
-  for bin in "${BINS[@]}"; do
-    [[ -x "${bin_dir}/${bin}" ]] || die "expected binary not found or not executable: ${bin_dir}/${bin}"
-  done
-
-  mkdir -p "$DIST_DIR"
-  archive_base="http-connect-v${ver}-${target_triple}"
-  STAGE_PARENT="$(mktemp -d)"
-  stage_dir="${STAGE_PARENT}/${archive_base}"
-
-  mkdir -p "${stage_dir}/examples"
-  for bin in "${BINS[@]}"; do
-    install -m 755 "${bin_dir}/${bin}" "${stage_dir}/${bin}"
-  done
   install -m 644 README.md "${stage_dir}/README.md"
   for f in examples/client.toml examples/server.toml examples/upstreams.toml; do
     if [[ -f "$f" ]]; then
@@ -173,6 +183,8 @@ cmd_package() {
     cd "$DIST_DIR"
     sha256sum "$(basename "$archive_path")" > "$(basename "$sha_path")"
   )
+
+  exec {lock_fd}>&-
 
   echo "==> Created archive: ${archive_path}"
   cat "$sha_path"
@@ -208,11 +220,11 @@ create_and_push_tag() {
 
 cmd_tag() {
   local ver tag
-  ver="$(resolve_version 0)"
+  ver="$(resolve_version release)"
   tag="v${ver}"
 
   check_clean_worktree
-  run_ci_if_enabled
+  HC_VERSION="$ver" run_ci_if_enabled
   create_and_push_tag "$tag"
 
   echo "==> Done. Tag ${tag} pushed (GitHub Actions release workflow will build multi-arch artifacts)."
@@ -220,7 +232,7 @@ cmd_tag() {
 
 cmd_release() {
   local ver tag target_triple archive_base archive_path sha_path head_commit
-  ver="$(resolve_version 0)"
+  ver="$(resolve_version release)"
   tag="v${ver}"
   target_triple="$(resolve_target)"
   head_commit="$(git rev-parse HEAD)"
@@ -231,8 +243,8 @@ cmd_release() {
   fi
 
   check_clean_worktree
-  run_ci_if_enabled
-  cmd_package
+  HC_VERSION="$ver" run_ci_if_enabled
+  cmd_package "$ver"
 
   archive_base="http-connect-v${ver}-${target_triple}"
   archive_path="${DIST_DIR}/${archive_base}.tar.gz"
@@ -246,7 +258,7 @@ cmd_release() {
     --generate-notes
     --draft
   )
-  if [[ "$tag" == *-* ]]; then
+  if [[ "${tag%%+*}" == *-* ]]; then
     gh_args+=(--prerelease)
   fi
 
@@ -271,7 +283,12 @@ cmd_release() {
 main() {
   local subcmd="${1:-}"
   case "$subcmd" in
-    package) cmd_package ;;
+    version) resolve_version ;;
+    package)
+      local ver
+      ver="$(resolve_version)"
+      cmd_package "$ver"
+      ;;
     tag)     cmd_tag ;;
     release) cmd_release ;;
     -h|--help|help|"") usage ;;

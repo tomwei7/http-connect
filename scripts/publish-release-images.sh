@@ -13,6 +13,8 @@ for bin in hc-client hc-server; do
   image="oci-archive:$out/$bin.tar"
   ref="$registry/$bin:$tag"
   skopeo inspect --raw "$image" > "$work/local"
+  jq -e --arg version "$version" '.annotations["org.opencontainers.image.version"] == $version' \
+    "$work/local" >/dev/null || { echo "Version mismatch for $ref" >&2; exit 1; }
   if skopeo inspect --raw "docker://$ref" > "$work/remote" 2>"$work/error"; then
     # A rebuild may refresh base layers. Only reuse an index for this source and
     # revision whose two tested executables match the current release archives.
@@ -20,12 +22,13 @@ for bin in hc-client hc-server; do
       def identity: [
         .annotations["org.opencontainers.image.source"],
         .annotations["org.opencontainers.image.revision"],
+        .annotations["org.opencontainers.image.version"],
         .annotations["io.github.http-connect.binary.amd64"],
         .annotations["io.github.http-connect.binary.arm64"],
         ([.manifests[].platform | .os + "/" + .architecture] | sort)
       ];
       (.[0] | identity) as $expected |
-      ($expected[0:4] | all(type == "string" and length > 0)) and
+      ($expected[0:5] | all(type == "string" and length > 0)) and
       (.[1] | identity) == $expected
     ' "$work/local" "$work/remote" >/dev/null || {
       echo "Refusing to replace an existing image for a different build: $ref" >&2
