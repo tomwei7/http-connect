@@ -43,6 +43,47 @@ cargo build --release
 # Produces target/release/hc-client and target/release/hc-server
 ```
 
+### Run the release images
+
+Releases that include a **Container images** section provide `ghcr.io/tomwei7/hc-client`
+and `ghcr.io/tomwei7/hc-server` for Linux amd64 and arm64. Copy the pull commands from
+that section to pin the exact image digests. For the commands below, set `VERSION` to
+the image tag from the release (the version without the leading `v`).
+
+Both images run as UID/GID `65532:65532`. Mount each role's configuration directory
+read-only at `/etc/http-connect`. For the server, put `server.toml` and its TLS files in
+`./server-config`. Give the container user read access to the key and configure your
+own credentials. The HTTPS and HTTP/3 listeners in `examples/server.toml` use the same
+port number over TCP and UDP:
+
+```bash
+docker run --rm --name hc-server \
+  -v "$PWD/server-config:/etc/http-connect:ro" \
+  -p 8443:8443/tcp -p 8443:8443/udp "ghcr.io/tomwei7/hc-server:${VERSION}"
+```
+
+For a host application's HTTP proxy, put `client.toml` and `upstreams.toml` in
+`./client-config`. Use the HTTP inbound shown below with `listen = "0.0.0.0:3128"`.
+Configure an upstream reachable from the container. Mount the directory so upstream
+file replacements remain visible to hot reload.
+
+```bash
+docker run --rm --name hc-client \
+  -v "$PWD/client-config:/etc/http-connect:ro" \
+  -p 127.0.0.1:3128:3128/tcp "ghcr.io/tomwei7/hc-client:${VERSION}"
+```
+
+The example files enable file auditing. To use it, set an absolute `audit.path` such as
+`/var/log/http-connect/audit.jsonl` and mount its parent directory writable by UID 65532 (for example,
+`-v "$PWD/logs:/var/log/http-connect"`). For DNS, publish both UDP and TCP on the
+configured port and set `dns.allow_clients` for a non-loopback listener.
+
+On a Linux gateway, the client image includes `iptables`, `ip6tables`, and `ip`.
+To manage host PREROUTING rules with the transparent inbound, run in the host network
+namespace with `--network host --user 0:0 --cap-add NET_ADMIN` and configure the gateway's
+ingress interfaces and kernel routing support. The HTTP and DNS examples use unprivileged
+ports and ordinary outbound sockets.
+
 ### Run `hc-server`
 ```bash
 # Using a config file
@@ -218,5 +259,6 @@ DRY_RUN=1 make release
 GitHub Actions workflows:
 - `.github/workflows/ci.yml`: runs `make fmt-check`, `make lint`, `make test`, and `make build-release` (`--locked`) on pushes and pull requests to `main`.
 - `.github/workflows/release.yml`:
-  - On `v*.*.*` tag pushes: verifies the tag matches `Cargo.toml`, runs `make ci`, builds static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` archives (asserting no `PT_INTERP`), verifies checksums, and publishes them with `SHA256SUMS` to GitHub Releases (automatically marking `-` tags as prereleases).
-  - On manual `workflow_dispatch`: runs a dry-run multi-arch build and uploads workflow artifacts without creating or modifying GitHub Releases.
+  - On version tag pushes, it verifies the Cargo version, runs `make ci`, and packages the two static musl targets. It builds the client and server images from those archives, compares the binaries byte for byte, runs both architectures and tests a CONNECT tunnel before pushing the two indexes to GHCR. GitHub Release notes contain the digest-pinned pull commands alongside the existing tarballs and `SHA256SUMS`.
+  - Image tags use the exact release version, including prerelease suffixes. SemVer build metadata uses `_` in place of `+` in OCI tags. The publish job uses the repository's `GITHUB_TOKEN` with `packages: write`. On first publication, check the GHCR package visibility and grant read access to the intended users.
+  - Manual `workflow_dispatch` runs the same build and smoke tests and uploads the tarballs and both OCI image archives as Actions artifacts. Registry and GitHub Release publication are gated on a tag push.
