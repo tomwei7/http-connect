@@ -3,7 +3,7 @@
 set -euo pipefail
 out=${1:-dist/images}
 registry=${2:?expected a destination registry namespace}
-version=${3:?expected a version}
+version=$(VERSION="${3:?expected a version}" "$(dirname "$0")/release.sh" release-version)
 # SemVer build metadata uses '+' which OCI tags cannot contain.
 tag=${version//+/_}
 work=$(mktemp -d)

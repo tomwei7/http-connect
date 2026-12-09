@@ -50,6 +50,9 @@ lint: ## Run clippy across all targets with warnings denied
 test: ## Run all unit and integration tests
 	$(CARGO) test $(CARGO_FLAGS)
 	./tests/release_version.sh
+	./tests/release_draft.sh
+	./tests/release_package.sh
+	python3 tests/release_notes.py
 
 test-unit: ## Run library unit tests only
 	$(CARGO) test --lib $(CARGO_FLAGS)
@@ -97,7 +100,7 @@ release-tag: ## Verify CI, create annotated v<version> tag, and push to trigger 
 	CARGO="$(CARGO)" CARGO_FLAGS="$(CARGO_FLAGS)" CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" \
 		./scripts/release.sh tag
 
-release: ## Verify CI, package locally, and create/update a draft GitHub Release via gh
+release: ## Verify CI, package locally, and create or update a matching GitHub draft via gh
 	TARGET="$(TARGET)" DIST_DIR="$(DIST_DIR)" CARGO="$(CARGO)" \
 		CARGO_FLAGS="$(CARGO_FLAGS)" CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" \
 		./scripts/release.sh release
