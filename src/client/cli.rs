@@ -325,6 +325,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn http_quick_start_uses_the_requested_listen_address() {
+        for listen in [
+            "127.0.0.1:3128",
+            "0.0.0.0:3128",
+            "[::]:3128",
+            "192.168.1.10:3128",
+        ] {
+            let cli = ClientCli::parse_from([
+                "hc-client",
+                "--mode",
+                "http",
+                "--listen",
+                listen,
+                "--upstream",
+                "127.0.0.1:8080",
+            ]);
+            let resolved = cli.build_config().unwrap();
+            assert_eq!(
+                resolved.main.inbounds[0].listen,
+                listen.parse::<SocketAddr>().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn quick_start_cli_builds_valid_config() {
         let cli = ClientCli::parse_from([
             "hc-client",

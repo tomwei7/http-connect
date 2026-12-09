@@ -832,15 +832,11 @@ impl ClientConfig {
                     inbound.listen
                 )));
             }
-            if inbound.mode == InboundMode::Http {
-                if !inbound.listen.ip().is_loopback() {
-                    return Err(Error::Config(
-                        "unauthenticated HTTP proxy must listen on a loopback address".into(),
-                    ));
-                }
-                if inbound.sniff.enabled {
-                    return Err(Error::Config("HTTP proxy targets come from the request; disable sniffing on this inbound".into()));
-                }
+            if inbound.mode == InboundMode::Http && inbound.sniff.enabled {
+                return Err(Error::Config(
+                    "HTTP proxy targets come from the request; disable sniffing on this inbound"
+                        .into(),
+                ));
             }
             if inbound.sniff.enabled && inbound.sniff.protocols.is_empty() {
                 return Err(Error::Config(format!(
