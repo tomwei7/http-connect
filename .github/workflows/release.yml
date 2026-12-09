@@ -41,7 +41,7 @@ jobs:
           else
             requested="${INPUT_VERSION:-0.0.0-dev+g$(git rev-parse --short HEAD)}"
           fi
-          version=$(VERSION="$requested" ./scripts/release.sh version)
+          version=$(VERSION="$requested" ./scripts/release.sh release-version)
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
@@ -101,7 +101,9 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           ./scripts/release.sh package
-          for bin in "target/${TARGET}/release/hc-client" "target/${TARGET}/release/hc-server"; do
+          root="http-connect-v${VERSION}-${TARGET}"
+          tar -xzf "dist/${root}.tar.gz" -C "$RUNNER_TEMP" "$root/hc-client" "$root/hc-server"
+          for bin in "$RUNNER_TEMP/$root/hc-client" "$RUNNER_TEMP/$root/hc-server"; do
             file "$bin"
             if readelf -l "$bin" | grep -q 'INTERP'; then
               echo "error: ${bin} is dynamically linked (found PT_INTERP)" >&2
@@ -194,6 +196,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -227,22 +231,26 @@ jobs:
             echo '```'
             echo '<!-- /hc-container-images -->'
           } > images.md
+          prerelease=false
+          if [[ "${TAG%%+*}" == *-* ]]; then prerelease=true; fi
           view_err=""
-          if view_err="$(gh release view "$TAG" --json body --jq '.body // ""' 2>&1 > existing.md)"; then
+          if view_err="$(gh release view "$TAG" --json body,isDraft,targetCommitish 2>&1 > existing.json)"; then
+            python3 scripts/update-release-notes.py existing.json images.md > notes.md
+            args=(gh release edit "$TAG" --notes-file notes.md)
+            if jq -e '.isDraft' existing.json >/dev/null; then
+              target=$(jq -er '.targetCommitish' existing.json)
+              draft_commit=$(gh api "repos/{owner}/{repo}/commits/$target" --jq .sha)
+              if [[ "$draft_commit" != "$(git rev-parse HEAD)" ]]; then
+                echo "error: draft $TAG targets $draft_commit, which differs from the release commit" >&2
+                exit 1
+              fi
+              args+=(--draft=false "--prerelease=$prerelease")
+            fi
             gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS --clobber
-            if grep -Fxq '<!-- hc-container-images -->' existing.md; then
-              sed -e '/^<!-- hc-container-images -->$/r images.md' \
-                  -e '/^<!-- hc-container-images -->$/,/^<!-- \/hc-container-images -->$/d' existing.md > notes.md
-            else
-              { cat existing.md; echo; cat images.md; } > notes.md
-            fi
-            gh release edit "$TAG" --notes-file notes.md
-          elif grep -qi "release not found" <<< "$view_err"; then
-            args=(gh release create "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS --title "$TAG" --generate-notes --notes-file images.md)
-            if [[ "${TAG%%+*}" == *-* ]]; then
-              args+=(--prerelease)
-            fi
             "${args[@]}"
+          elif grep -qi "release not found" <<< "$view_err"; then
+            gh release create "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS \
+              --title "$TAG" --generate-notes --notes-file images.md "--prerelease=$prerelease"
           else
             echo "error: failed to query GitHub Release '${TAG}': ${view_err}" >&2
             exit 1

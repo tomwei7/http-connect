@@ -29,12 +29,13 @@ Usage: scripts/release.sh <command>
 
 Commands:
   version   Print the version used for local builds and packages
+  release-version  Validate and print the version for a tagged release and its OCI images
   package   Build versioned binaries and create .tar.gz + .sha256 in DIST_DIR
   tag       Recommended CI release flow: run CI checks, verify clean git tree and version,
             create annotated v<version> tag, and push it to trigger GitHub Actions
             multi-arch musl builds and GitHub Release publishing
   release   Local draft release flow: run CI checks, build & package locally, and create a
-            DRAFT GitHub Release (or upload local assets to an existing release) via gh CLI
+            DRAFT GitHub Release (or update assets in an existing draft) via gh CLI
             without pushing a git tag (so it does not race with .github/workflows/release.yml)
 
 Environment variables:
@@ -85,6 +86,10 @@ resolve_version() {
       ver=$dev_version
     fi
   fi
+  # Replacing '+' with '_' in the OCI tag preserves the ASCII version length.
+  if [[ "$mode" == release && ${#ver} -gt 128 ]]; then
+    die "release version exceeds the 128-character OCI tag limit"
+  fi
   printf '%s\n' "$ver"
 }
 
@@ -126,29 +131,31 @@ stage_matching_binaries() {
 }
 
 cmd_package() {
-  local ver target_triple bin_dir archive_base stage_dir archive_path sha_path
+  local ver target_triple archive_base stage_dir archive_path sha_path
   ver="$1"
   target_triple="$(resolve_target)"
   [[ -n "$target_triple" ]] || die "failed to determine Rust target triple"
 
-  if [[ -n "$TARGET" ]]; then
-    bin_dir="${CARGO_TARGET_DIR}/${TARGET}/release"
-  else
-    bin_dir="${CARGO_TARGET_DIR}/release"
-  fi
+  local bin_subdir="${TARGET:+$TARGET/}release"
+  local package_target_dir="$CARGO_TARGET_DIR/hc-package"
+  local package_bin_dir="$package_target_dir/$bin_subdir"
 
   archive_base="http-connect-v${ver}-${target_triple}"
   STAGE_PARENT="$(mktemp -d)"
   stage_dir="${STAGE_PARENT}/${archive_base}"
-  mkdir -p "$bin_dir" "$stage_dir/examples" "$DIST_DIR"
-  # Serialize packagers that share Cargo's output binaries for this target.
+  mkdir -p "$package_bin_dir" "$stage_dir/examples" "$DIST_DIR"
+  # Ordinary Cargo builds use a separate target directory. Serialize packagers
+  # until their binaries and archive checksums have been staged.
   local lock_fd bin
-  exec {lock_fd}>"$bin_dir/.hc-package.lock"
+  exec {lock_fd}>"$package_bin_dir/.hc-package.lock"
   flock "$lock_fd"
-  if [[ "$SKIP_BUILD" == "1" ]] && stage_matching_binaries "$bin_dir" "$stage_dir" "$ver"; then
+  if [[ "$SKIP_BUILD" == "1" ]] && {
+    stage_matching_binaries "$CARGO_TARGET_DIR/$bin_subdir" "$stage_dir" "$ver" ||
+      stage_matching_binaries "$package_bin_dir" "$stage_dir" "$ver"
+  }; then
     echo "==> Reusing binaries reporting $ver"
   else
-    local -a cmd=("$CARGO" build --release --bins)
+    local -a cmd=("$CARGO" build --release --bins --target-dir "$package_target_dir")
     if [[ -n "$TARGET" ]]; then
       cmd+=(--target "$TARGET")
     fi
@@ -160,7 +167,7 @@ cmd_package() {
     echo "==> Building release binaries: ${cmd[*]}"
     HC_VERSION="$ver" "${cmd[@]}"
     for bin in "${BINS[@]}"; do
-      install -m 755 "$bin_dir/$bin" "$stage_dir/$bin"
+      install -m 755 "$package_bin_dir/$bin" "$stage_dir/$bin"
     done
   fi
   install -m 644 README.md "${stage_dir}/README.md"
@@ -240,13 +247,6 @@ cmd_release() {
   command -v gh >/dev/null 2>&1 || die "gh CLI is required for 'release' command"
   if [[ "$DRY_RUN" != "1" ]]; then
     gh auth status >/dev/null 2>&1 || die "gh CLI is not authenticated; run 'gh auth login' first"
-    # An explicit VERSION may name a release that already belongs to another commit.
-    local remote_refs tagged_commit
-    remote_refs=$(gh api "repos/{owner}/{repo}/git/matching-refs/tags/$tag" --jq '.[].ref')
-    if grep -Fxq "refs/tags/$tag" <<< "$remote_refs"; then
-      tagged_commit=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha)
-      [[ "$tagged_commit" == "$head_commit" ]] || die "remote $tag points to $tagged_commit, not HEAD ($head_commit)"
-    fi
   fi
 
   check_clean_worktree
@@ -271,19 +271,30 @@ cmd_release() {
 
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "[dry-run] ${gh_args[*]}"
-    echo "[dry-run] (if release '${tag}' already exists: gh release upload ${tag} ${archive_path} ${sha_path} --clobber)"
+    echo "[dry-run] (if a matching draft exists: gh release upload ${tag} ${archive_path} ${sha_path} --clobber)"
     return 0
   fi
 
-  local view_err
-  if view_err="$(gh release view "$tag" 2>&1 >/dev/null)"; then
-    echo "==> GitHub Release ${tag} already exists; uploading local assets with --clobber"
+  local remote_refs tagged_commit="" draft_target
+  remote_refs=$(gh api "repos/{owner}/{repo}/git/matching-refs/tags/$tag" --jq '.[].ref')
+  if grep -Fxq "refs/tags/$tag" <<< "$remote_refs"; then
+    tagged_commit=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha)
+    [[ "$tagged_commit" == "$head_commit" ]] || die "remote $tag points to $tagged_commit, not HEAD ($head_commit)"
+  fi
+  if draft_target=$(gh release view "$tag" --json isDraft,targetCommitish --jq 'select(.isDraft) | .targetCommitish' 2>&1); then
+    [[ -n "$draft_target" ]] || die "only drafts can be updated locally; $tag is published or has no verifiable draft target"
+    if [[ -z "$tagged_commit" ]]; then
+      local draft_commit
+      draft_commit=$(gh api "repos/{owner}/{repo}/commits/$draft_target" --jq .sha)
+      [[ "$draft_commit" == "$head_commit" ]] || die "draft $tag targets $draft_commit, not HEAD ($head_commit)"
+    fi
+    echo "==> Updating assets in GitHub draft ${tag}"
     gh release upload "$tag" "$archive_path" "$sha_path" --clobber
-  elif grep -qi "release not found" <<< "$view_err"; then
+  elif grep -qi "release not found" <<< "$draft_target"; then
     echo "==> Creating draft GitHub Release ${tag} targeting ${head_commit}"
     "${gh_args[@]}"
   else
-    die "failed to query GitHub Release '${tag}': ${view_err}"
+    die "failed to query GitHub Release '${tag}': ${draft_target}"
   fi
 }
 
@@ -291,6 +302,7 @@ main() {
   local subcmd="${1:-}"
   case "$subcmd" in
     version) resolve_version ;;
+    release-version) resolve_version release ;;
     package)
       local ver
       ver="$(resolve_version)"

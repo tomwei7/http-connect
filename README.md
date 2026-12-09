@@ -246,7 +246,7 @@ make package
 make release-tag VERSION=0.0.2
 
 # Local draft release flow: verify CI, package current host arch, and create a draft
-# GitHub Release (or upload assets to an existing release) via gh without pushing a tag
+# GitHub Release (or update a matching draft) via gh without pushing a tag
 make release VERSION=0.0.2
 
 # Preview tag / gh mutation commands without pushing or calling gh create/upload
@@ -257,6 +257,10 @@ DRY_RUN=1 make release VERSION=0.0.2
 
 Git tags of the form `v<SemVer>` supply the release version. Pushing a tag directly,
 such as `v0.0.2-rc.1`, triggers the same workflow. Cargo package publishing is disabled.
+The version used for a release must fit in the 128-character OCI tag limit.
+`make release` updates assets only in a draft for the current commit. When the tag
+is pushed, the workflow publishes the matching draft with the verified archives,
+checksums, and image digests.
 
 `make build`, `make build-release`, and `make package` use an explicit `VERSION`, or
 the single release tag at `HEAD`. If several release tags point to that commit, pass
