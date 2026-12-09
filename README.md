@@ -1,6 +1,6 @@
 # `http-connect`
 
-Linux transparent TCP and local HTTP forward proxy (`hc-client`) and full-protocol HTTP CONNECT proxy server (`hc-server`) written in Rust.
+Linux transparent TCP and HTTP forward proxy (`hc-client`) and full-protocol HTTP CONNECT proxy server (`hc-server`) written in Rust.
 
 ## Features
 
@@ -70,7 +70,7 @@ cargo build --release
   --sniff
 ```
 
-### Use a local HTTP proxy
+### Use an HTTP forward proxy
 
 Start a loopback listener using your existing upstream configuration:
 
@@ -83,7 +83,8 @@ curl -x http://127.0.0.1:3128 https://example.com/
 Applications can set both `http_proxy` and `https_proxy` to `http://127.0.0.1:3128`.
 The client accepts absolute-form HTTP requests and HTTPS CONNECT tunnels. Configure
 upstream credentials, transport protocol and certificates in the upstreams file.
-Only processes with access to this loopback listener should be trusted to use those credentials.
+The listener accepts requests without inbound authentication. Anyone who can reach it
+can use the configured upstream credentials to proxy traffic.
 Upstream authentication failures return HTTP 502 to the application.
 
 To use the same listener in a client configuration:
@@ -96,6 +97,12 @@ name = "local-http"
 mode = "http"
 listen = "127.0.0.1:3128"
 ```
+
+To serve a trusted LAN, set `listen` (or `--listen`) to the host's LAN address and
+restrict access to the intended clients with your firewall. For Docker bridge networking,
+set `listen = "0.0.0.0:3128"` inside the container and publish the port with
+`-p 127.0.0.1:3128:3128/tcp` for host applications. Containers on the same Docker
+network can also reach the proxy directly, so use a network shared only with trusted services.
 
 HTTP inbounds use the destination in each request. They can coexist with transparent
 listeners and work without firewall rules or sniffing. Use CONNECT for upgraded protocols;

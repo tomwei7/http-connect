@@ -736,16 +736,14 @@ enabled = false
 [[inbounds]]
 name = "proxy"
 mode = "http"
-listen = "127.0.0.1:0"
+listen = "0.0.0.0:0"
 "#;
-    assert!(
-        ClientConfig::parse_and_resolve(&cfg.replace("127.0.0.1:0", "0.0.0.0:0"), dir.path())
-            .is_err()
-    );
     let client = ClientRuntime::start(ClientConfig::parse_and_resolve(cfg, dir.path()).unwrap())
         .await
         .unwrap();
-    let proxy = client.bound_inbounds[0].1;
+    let listen = client.bound_inbounds[0].1;
+    assert_eq!(listen.ip(), std::net::Ipv4Addr::UNSPECIFIED);
+    let proxy = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, listen.port()));
     let echo = spawn_echo_server().await;
 
     tokio::time::timeout(Duration::from_secs(10), async {
