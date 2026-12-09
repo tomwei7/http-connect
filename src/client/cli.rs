@@ -52,7 +52,7 @@ impl From<CliProtocol> for UpstreamProtocol {
 
 /// Linux transparent TCP proxy client forwarding traffic via HTTP/1.x, HTTP/2, or HTTP/3 CONNECT.
 #[derive(Debug, Parser)]
-#[command(name = "hc-client", version, about)]
+#[command(name = "hc-client", version = crate::VERSION, about)]
 pub struct ClientCli {
     /// Path to TOML main configuration file.
     #[arg(short = 'c', long = "config")]

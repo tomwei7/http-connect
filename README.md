@@ -48,7 +48,7 @@ cargo build --release
 Releases that include a **Container images** section provide `ghcr.io/tomwei7/hc-client`
 and `ghcr.io/tomwei7/hc-server` for Linux amd64 and arm64. Copy the pull commands from
 that section to pin the exact image digests. For the commands below, set `VERSION` to
-the image tag from the release (the version without the leading `v`).
+the image tag from the release (omit the leading `v` and replace any `+` with `_`).
 
 Both images run as UID/GID `65532:65532`. Mount each role's configuration directory
 read-only at `/etc/http-connect`. For the server, put `server.toml` and its TLS files in
@@ -242,23 +242,34 @@ make demo
 # Package release tarball + SHA256 into dist/
 make package
 
-# Recommended CI release flow: verify CI & version, create annotated v<version> tag,
-# and push it to trigger GitHub Actions multi-arch static musl release
-make release-tag
+# Run CI, create v0.0.2 on the current commit, and push the tag to publish
+make release-tag VERSION=0.0.2
 
 # Local draft release flow: verify CI, package current host arch, and create a draft
 # GitHub Release (or upload assets to an existing release) via gh without pushing a tag
-make release
+make release VERSION=0.0.2
 
 # Preview tag / gh mutation commands without pushing or calling gh create/upload
-# (still runs `make ci` and builds packages unless SKIP_CI=1 / SKIP_BUILD=1 are also set)
-DRY_RUN=1 make release-tag
-DRY_RUN=1 make release
+# A dry run still performs the CI and packaging steps for the selected command
+DRY_RUN=1 make release-tag VERSION=0.0.2
+DRY_RUN=1 make release VERSION=0.0.2
 ```
+
+Git tags of the form `v<SemVer>` supply the release version. Pushing a tag directly,
+such as `v0.0.2-rc.1`, triggers the same workflow. Cargo package publishing is disabled.
+
+`make build`, `make build-release`, and `make package` use an explicit `VERSION`, or
+the single release tag at `HEAD`. If several release tags point to that commit, pass
+`VERSION` to select one. An untagged checkout produces `0.0.0-dev+g<short-commit>`.
+To start a new release on an untagged commit, supply `VERSION` explicitly.
+With `SKIP_BUILD=1`, packaging reuses binaries only if both can run on the build host
+and report the selected version. Otherwise it runs Cargo with that version.
+For direct Cargo builds, use `HC_VERSION=0.0.2 cargo build --release --locked` to set
+the CLI version. A plain Cargo build reports `0.0.0-dev`.
 
 GitHub Actions workflows:
 - `.github/workflows/ci.yml`: runs `make fmt-check`, `make lint`, `make test`, and `make build-release` (`--locked`) on pushes and pull requests to `main`.
 - `.github/workflows/release.yml`:
-  - On version tag pushes, it verifies the Cargo version, runs `make ci`, and packages the two static musl targets. It builds the client and server images from those archives, compares the binaries byte for byte, runs both architectures and tests a CONNECT tunnel before pushing the two indexes to GHCR. GitHub Release notes contain the digest-pinned pull commands alongside the existing tarballs and `SHA256SUMS`.
+  - On version tag pushes, it validates the triggering tag, injects its version into both binaries, runs `make ci`, and packages the two static musl targets. It builds the client and server images from those archives, compares the binaries byte for byte, checks their CLI versions and OCI labels on both architectures, and tests a CONNECT tunnel before pushing the two indexes to GHCR. GitHub Release notes contain the digest-pinned pull commands alongside the existing tarballs and `SHA256SUMS`.
   - Image tags use the exact release version, including prerelease suffixes. SemVer build metadata uses `_` in place of `+` in OCI tags. The publish job uses the repository's `GITHUB_TOKEN` with `packages: write`. On first publication, check the GHCR package visibility and grant read access to the intended users.
-  - Manual `workflow_dispatch` runs the same build and smoke tests and uploads the tarballs and both OCI image archives as Actions artifacts. Registry and GitHub Release publication are gated on a tag push.
+  - Manual `workflow_dispatch` uses the supplied version or `0.0.0-dev+g<short-commit>`. It runs the same build and smoke tests and uploads the tarballs and both OCI image archives as Actions artifacts. Registry and GitHub Release publication are gated on a tag push.

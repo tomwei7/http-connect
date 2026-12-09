@@ -1,6 +1,11 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("http-connect is a Linux-only project (requires Linux REDIRECT/TPROXY/SO_MARK).");
 
+pub const VERSION: &str = match option_env!("HC_VERSION") {
+    Some(version) => version,
+    None => "0.0.0-dev",
+};
+
 pub mod admin;
 pub mod audit;
 pub mod client;

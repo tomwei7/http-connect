@@ -28,7 +28,7 @@ impl From<CliServerProtocol> for ServerProtocol {
 
 /// HTTP/1.x, HTTP/2, and HTTP/3 CONNECT proxy server (`hc-server`).
 #[derive(Debug, Parser)]
-#[command(name = "hc-server", version, about)]
+#[command(name = "hc-server", version = crate::VERSION, about)]
 pub struct ServerCli {
     /// Path to TOML server configuration file.
     #[arg(short = 'c', long = "config")]

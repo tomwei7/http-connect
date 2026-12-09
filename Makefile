@@ -28,11 +28,11 @@ help: ## Show available targets and usage
 	@echo "  PREFIX=<path>      Install prefix (default: ~/.local)"
 	@echo "  DESTDIR=<path>     Staging root prepended to PREFIX for install/uninstall"
 	@echo "  DIST_DIR=<path>    Output directory for release archives (default: dist)"
-	@echo "  VERSION=<semver>   Override archive version (for 'package' only)"
+	@echo "  VERSION=<semver>   Build or release version (e.g. 0.2.0 or v0.2.0)"
 	@echo "  CARGO_FLAGS=<...>  Extra flags forwarded to cargo (e.g. --locked)"
 	@echo "  DRY_RUN=1          Preview tag/release mutations without pushing or calling gh create"
 	@echo "  SKIP_CI=1          Skip 'make ci' gate in release-tag / release"
-	@echo "  SKIP_BUILD=1       Reuse existing binaries in package / release"
+	@echo "  SKIP_BUILD=1       Reuse binaries when both report the requested version"
 	@echo "  ALLOW_DIRTY=1      Allow release-tag / release with uncommitted changes"
 
 check: ## Fast compile check across all targets (lib, bins, tests, examples)
@@ -49,6 +49,7 @@ lint: ## Run clippy across all targets with warnings denied
 
 test: ## Run all unit and integration tests
 	$(CARGO) test $(CARGO_FLAGS)
+	./tests/release_version.sh
 
 test-unit: ## Run library unit tests only
 	$(CARGO) test --lib $(CARGO_FLAGS)
@@ -59,10 +60,10 @@ test-e2e: ## Run all integration tests under tests/
 ci: fmt-check lint test ## Run full local CI checks (fmt-check, lint, test)
 
 build: ## Build debug binaries (hc-client, hc-server)
-	$(CARGO) build --bins $(TARGET_FLAG) $(CARGO_FLAGS)
+	version=$$(./scripts/release.sh version) && HC_VERSION="$$version" $(CARGO) build --bins $(TARGET_FLAG) $(CARGO_FLAGS)
 
 build-release: ## Build optimized release binaries (supports TARGET=...)
-	$(CARGO) build --release --bins $(TARGET_FLAG) $(CARGO_FLAGS)
+	version=$$(./scripts/release.sh version) && HC_VERSION="$$version" $(CARGO) build --release --bins $(TARGET_FLAG) $(CARGO_FLAGS)
 
 install: build-release ## Install release binaries to $(DESTDIR)$(PREFIX)/bin
 	@for bin in $(BINS); do \
