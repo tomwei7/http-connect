@@ -240,6 +240,13 @@ cmd_release() {
   command -v gh >/dev/null 2>&1 || die "gh CLI is required for 'release' command"
   if [[ "$DRY_RUN" != "1" ]]; then
     gh auth status >/dev/null 2>&1 || die "gh CLI is not authenticated; run 'gh auth login' first"
+    # An explicit VERSION may name a release that already belongs to another commit.
+    local remote_refs tagged_commit
+    remote_refs=$(gh api "repos/{owner}/{repo}/git/matching-refs/tags/$tag" --jq '.[].ref')
+    if grep -Fxq "refs/tags/$tag" <<< "$remote_refs"; then
+      tagged_commit=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha)
+      [[ "$tagged_commit" == "$head_commit" ]] || die "remote $tag points to $tagged_commit, not HEAD ($head_commit)"
+    fi
   fi
 
   check_clean_worktree
