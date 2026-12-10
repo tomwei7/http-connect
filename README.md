@@ -1,134 +1,81 @@
-# `http-connect`
+# http-connect
 
-Linux transparent TCP and HTTP forward proxy (`hc-client`) and full-protocol HTTP CONNECT proxy server (`hc-server`) written in Rust.
+Route application traffic and DNS queries through an HTTP CONNECT proxy on Linux.
+`hc-client` gives applications a local HTTP proxy, a DNS listener, or a
+transparent TCP gateway. It handles the upstream protocol, TLS, and credentials.
+Point it at an existing CONNECT proxy or run the included `hc-server`.
 
-## Features
-
-### `hc-client` (Linux Transparent Proxy Client)
-- **Linux Transparent Interception**:
-  - `REDIRECT` (`SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST`, IPv4/IPv6/dual-stack)
-  - `TPROXY` (`IP_TRANSPARENT` / `IPV6_TRANSPARENT`)
-  - Built-in self-loop detection & outbound `SO_MARK` (`fwmark`) on both TCP and QUIC UDP sockets
-- **Optional Automatic `iptables` Management** (`[iptables].enabled` / `--auto-iptables`):
-  - Automatically intercepts inbound `PREROUTING` TCP traffic whose destination is **not** the current host (`-m addrtype --dst-type LOCAL -j RETURN`)
-  - Supports both `REDIRECT` (`nat`) and `TPROXY` (`mangle` + `ip rule` / `ip route`)
-  - Supports `dry_run` preview and automatic rule cleanup on graceful exit
-- **Optional Protocol Sniffing**: TLS ClientHello SNI and HTTP/1.x `Host` extraction with timeout fallback and zero byte loss
-- **Rich HTTP CONNECT Upstream Protocols**:
-  - `http1` (cleartext HTTP/1.x), `https1` (TLS + HTTP/1.x)
-  - `http2` (TLS ALPN `h2`), `h2c` (cleartext HTTP/2) — with multiplexed connection pool, PING keepalive, and auto-reconnect
-  - `http3` (QUIC / TLS 1.3 ALPN `h3`) — with `SO_MARK` UDP socket, multiplexed QUIC pool, and auto-reconnect
-  - `auto` (TLS ALPN `["h2", "http/1.1"]` negotiation)
-- **TLS & Auth**: Basic Auth (`Proxy-Authorization`), custom `CONNECT` headers, custom CA, mTLS client certificates, SNI override, optional `insecure_skip_verify`
-- **Multi-Upstream Scheduling & Active Health Checks**: `failover`, `round_robin`, `least_conn`, `weighted`, passive circuit breaker, connect-phase retry, and optional active periodic probing (`handshake`, `connect`, `http_get` with configurable URL defaulting to Google's `generate_204`) with per-upstream overrides and hot-reload lifecycle management
-- **External `upstreams_file` Hot Reload**:
-  - Dynamically reload upstreams via file watcher (`notify`), optional periodic check (`[reload].check_interval`), `SIGHUP`, or `POST /api/reload` when `upstreams_file` is configured
-  - Optional `[reload.pre_check_hook]` command executed (with timeout) before checking/reloading `upstreams_file`, aborting and preserving active upstreams on hook failure
-  - Inline `[[upstreams]]` in the main config are static and explicitly disallow reload
-
-### `hc-server` (HTTP CONNECT Proxy Server)
-- **Protocols**: `http1`, `h2c`, `https` (ALPN `h2` + `http/1.1` on the same TCP port), `http2`, and `http3` (QUIC UDP, shareable port number with TCP)
-- **Security**: Multi-user `Proxy-Authorization: Basic` (`407`), optional mTLS client CA verification, and target ACL (`deny_private_ips`, allow/deny ports, CIDRs, and wildcard domains returning `403`)
-
-### Shared Observability (`hc-client` & `hc-server`)
-- **Embedded Web Dashboard** (`GET /`): zero external CDN dependencies, real-time SSE throughput graph, live active connections table with one-click Disconnect, upstream health/pool view, recent audit log viewer, and Reload Upstreams control
-- **Prometheus Metrics** (`GET /metrics`): OpenMetrics exposition covering active/total connections, TX/RX bytes, duration/handshake histograms, upstream health, H2/H3 pool connections & streams, sniffing, reload counts, and audit counters
-- **Structured JSONL Audit Log**: asynchronous bounded writer, size-based rotation, `SIGHUP` reopen (`logrotate` friendly), strict credential redaction
-
-## Quick Start
-
-### Build
-```bash
-cargo build --release
-# Produces target/release/hc-client and target/release/hc-server
+```text
+Application  -- HTTP proxy ---------+
+Gateway TCP  -- REDIRECT / TPROXY --+--> hc-client -- CONNECT --> upstream proxy --> target
+DNS client   -- UDP or TCP ---------+                 H1/H2/H3    (e.g. hc-server)
 ```
 
-### Run the release images
+[Install](#installation) · [Quick start](#quick-start) · [Configuration](#configuration) · [Docker](#docker) · [Operations](#operations) · [Development](#development--release-automation)
 
-Releases that include a **Container images** section provide `ghcr.io/tomwei7/hc-client`
-and `ghcr.io/tomwei7/hc-server` for Linux amd64 and arm64. Copy the pull commands from
-that section to pin the exact image digests. For the commands below, set `VERSION` to
-the image tag from the release (omit the leading `v` and replace any `+` with `_`).
+## Installation
 
-Both images run as UID/GID `65532:65532`. Mount each role's configuration directory
-read-only at `/etc/http-connect`. For the server, put `server.toml` and its TLS files in
-`./server-config`. Give the container user read access to the key and configure your
-own credentials. The HTTPS and HTTP/3 listeners in `examples/server.toml` use the same
-port number over TCP and UDP:
+Linux releases include both binaries for x86-64 and ARM64. Download the archive
+for your machine and its matching `.tar.gz.sha256` file from
+[GitHub Releases](https://github.com/tomwei7/http-connect/releases/latest).
 
-```bash
-docker run --rm --name hc-server \
-  -v "$PWD/server-config:/etc/http-connect:ro" \
-  -p 8443:8443/tcp -p 8443:8443/udp "ghcr.io/tomwei7/hc-server:${VERSION}"
+From the download directory, verify and install the binaries. Set `tag` to the
+release you downloaded. Make sure `$HOME/.local/bin` is on your `PATH` in each
+terminal used below.
+
+```sh
+tag=v0.0.2
+bundle="http-connect-${tag}-$(uname -m)-unknown-linux-musl"
+sha256sum -c "$bundle.tar.gz.sha256" &&
+  tar -xzf "$bundle.tar.gz" &&
+  install -D -t "$HOME/.local/bin" "$bundle/hc-client" "$bundle/hc-server"
 ```
 
-For a host application's HTTP proxy, put `client.toml` and `upstreams.toml` in
-`./client-config`. Use the HTTP inbound shown below with `listen = "0.0.0.0:3128"`.
-Configure an upstream reachable from the container. Mount the directory so upstream
-file replacements remain visible to hot reload.
+To build from a checkout with stable Rust and GNU Make, run
+`make install CARGO_FLAGS=--locked`. Container users can go straight to [Docker](#docker).
 
-```bash
-docker run --rm --name hc-client \
-  -v "$PWD/client-config:/etc/http-connect:ro" \
-  -p 127.0.0.1:3128:3128/tcp "ghcr.io/tomwei7/hc-client:${VERSION}"
+## Quick start
+
+Run both roles on one Linux machine. This example uses loopback ports, a
+throwaway password, and a local HTTP destination. It works offline once the
+binaries are installed.
+
+**Terminal 1** — start a CONNECT server that requires a password.
+
+```sh
+hc-server --listen 127.0.0.1:8080 --protocol http1 --auth demo:local-demo
 ```
 
-The example files enable file auditing. To use it, set an absolute `audit.path` such as
-`/var/log/http-connect/audit.jsonl` and mount its parent directory writable by UID 65532 (for example,
-`-v "$PWD/logs:/var/log/http-connect"`). For DNS, publish both UDP and TCP on the
-configured port and set `dns.allow_clients` for a non-loopback listener.
+**Terminal 2** — give applications a local proxy. Only `hc-client` needs the
+upstream password.
 
-On a Linux gateway, the client image includes `iptables`, `ip6tables`, and `ip`.
-To manage host PREROUTING rules with the transparent inbound, run in the host network
-namespace with `--network host --user 0:0 --cap-add NET_ADMIN` and configure the gateway's
-ingress interfaces and kernel routing support. The HTTP and DNS examples use unprivileged
-ports and ordinary outbound sockets.
-
-### Run `hc-server`
-```bash
-# Using a config file
-./target/release/hc-server -c examples/server.toml
-
-# Quick-start plain HTTP/1.1 server with Basic Auth
-./target/release/hc-server --listen 0.0.0.0:8080 --protocol http1 --auth alice:secret
+```sh
+hc-client --mode http --listen 127.0.0.1:3128 \
+  --upstream http://127.0.0.1:8080 --proxy-auth demo:local-demo
 ```
 
-### Run `hc-client`
-```bash
-# Using main config + hot-reloadable external upstreams.toml
-./target/release/hc-client -c examples/client.toml
+**Terminal 3** — send a request through both processes to the server's health
+endpoint. Clearing curl's bypass list makes it use the proxy even for loopback.
 
-# Dry-run automatic iptables rules
-./target/release/hc-client -c examples/client.toml --auto-iptables --iptables-dry-run
-
-# Quick-start CLI mode (inline upstream, no hot reload)
-./target/release/hc-client \
-  --mode tproxy \
-  --listen 0.0.0.0:12345 \
-  --upstream h3://proxy.example.com:8443 \
-  --proxy-auth alice:secret \
-  --fwmark 0x1 \
-  --sniff
+```sh
+curl --noproxy '' --proxy http://127.0.0.1:3128 http://127.0.0.1:9091/healthz
 ```
 
-### Use an HTTP forward proxy
+The response is `{"status":"ok"}`. To try an HTTPS tunnel with Internet access,
+run `curl --noproxy '' --proxy http://127.0.0.1:3128 https://example.org/`.
+For a browser, set its HTTP and HTTPS proxy to `127.0.0.1:3128`. Stop the two
+processes with Ctrl-C when finished.
 
-Start a loopback listener using your existing upstream configuration:
+## Configuration
 
-```bash
-./target/release/hc-client --mode http --listen 127.0.0.1:3128 --upstreams-file /path/to/upstreams.toml
-curl -x http://127.0.0.1:3128 http://example.com/
-curl -x http://127.0.0.1:3128 https://example.com/
-```
+### HTTP forward proxy
 
-Applications can set both `http_proxy` and `https_proxy` to `http://127.0.0.1:3128`.
-The client accepts absolute-form HTTP requests and HTTPS CONNECT tunnels. Configure
-upstream credentials, transport protocol and certificates in the upstreams file.
-The listener accepts requests without inbound authentication. Anyone who can reach it
-can use the configured upstream credentials to proxy traffic.
-Upstream authentication failures return HTTP 502 to the application.
+To keep the quick-start setup across runs, save the following two files in the
+same directory. The local listener accepts ordinary HTTP requests and HTTPS
+CONNECT tunnels. Applications that honor proxy environment variables can set
+both `http_proxy` and `https_proxy` to `http://127.0.0.1:3128`.
 
-To use the same listener in a client configuration:
+**client.toml**
 
 ```toml
 upstreams_file = "./upstreams.toml"
@@ -139,57 +86,195 @@ mode = "http"
 listen = "127.0.0.1:3128"
 ```
 
-To serve a trusted LAN, set `listen` (or `--listen`) to the host's LAN address and
-restrict access to the intended clients with your firewall. For Docker bridge networking,
-set `listen = "0.0.0.0:3128"` inside the container and publish the port with
-`-p 127.0.0.1:3128:3128/tcp` for host applications. Containers on the same Docker
-network can also reach the proxy directly, so use a network shared only with trusted services.
-
-HTTP inbounds use the destination in each request. They can coexist with transparent
-listeners and work without firewall rules or sniffing. Use CONNECT for upgraded protocols;
-the ordinary HTTP forwarding path supports streamed bodies and drops trailers.
-An origin idle timeout before response headers returns 504. A timeout during a streamed
-response interrupts the download. TCP resets release the upstream immediately. A TCP
-FIN alone leaves the response readable, so a silent origin can keep that request alive
-until the configured relay idle timeout.
-
-### Forward DNS over a CONNECT proxy
-
-Add a `[dns]` section to the client configuration to serve DNS on **UDP and TCP at the same address**. This minimal configuration runs DNS on its own. You can also add the section alongside existing `[[inbounds]]` listeners.
+**upstreams.toml**
 
 ```toml
-upstreams_file = "./upstreams.toml"
+[[upstreams]]
+name = "local-server"
+address = "127.0.0.1:8080"
+protocol = "http1"
 
+[upstreams.auth]
+username = "demo"
+password = "local-demo"
+```
+
+Keep the quick-start server running, stop the CLI client, then run
+`hc-client -c client.toml` from that directory. Repeat the curl check.
+To use a remote TLS-enabled proxy, change the upstream address and credentials
+and choose its protocol below.
+
+| Upstream protocol | Connection from hc-client to the CONNECT proxy |
+| --- | --- |
+| `http1` / `https1` | HTTP/1.x over plain TCP / TLS |
+| `h2c` / `http2` | HTTP/2 over plain TCP / TLS, with multiplexed streams |
+| `http3` | HTTP/3 over QUIC (UDP) with TLS 1.3 and multiplexed streams |
+| `auto` | TLS with ALPN negotiation for HTTP/2 or HTTP/1.1 |
+
+The local HTTP listener accepts requests without authentication. Anyone who can
+reach it can use its upstream credentials. For a LAN deployment, bind the LAN
+address and restrict access to the intended clients with your firewall. An
+upstream authentication failure appears to the application as HTTP 502.
+
+<details>
+<summary>HTTP streaming and connection lifetime</summary>
+
+Ordinary HTTP forwarding streams request and response bodies and drops trailers.
+Use CONNECT for upgraded protocols. An origin idle timeout before response
+headers returns 504. A timeout during a streamed response interrupts the
+download. A TCP reset releases the upstream immediately. A client that closes
+only its write side can still read the response until the relay idle timeout.
+
+</details>
+
+### DNS forwarding
+
+Add this block to `client.toml` and restart `hc-client`. The HTTP listener and
+DNS listener can run together. For a DNS-only client, omit `[[inbounds]]`.
+
+```toml
 [dns]
 listen = "127.0.0.1:1053"
-resolver = "https://dns.example.net/dns-query"
+resolver = "https://dns.google/dns-query"
 timeout = "5s"
 max_inflight = 128
 ```
 
-Replace the example URL with your resolver. Use `https://host/path` for DNS over HTTPS (HTTP/2 POST) or `tcp://host:53` for a TCP resolver reachable from the proxy. Both use the configured CONNECT proxy, its credentials and routing policy. The proxy's destination ACL must permit the resolver's address and port. For an absolute resolver name such as `dns.example.net.`, the CONNECT target keeps the trailing dot and TLS uses `dns.example.net` for certificate verification. For DoH, the client verifies the resolver's TLS certificate inside the tunnel. Set `dns.ca_cert` for a private CA. With DNS/TCP, the proxy-to-resolver leg is plaintext.
+```text
+dig -- UDP or TCP --> hc-client == CONNECT tunnel via proxy ==> resolver
+                      :1053        HTTP/2 POST over TLS (DoH)
+                                   or length-prefixed DNS over TCP
+```
+
+Choose a resolver the CONNECT proxy can reach and whose port its ACL permits.
+With DoH, `hc-client` verifies the resolver certificate inside the tunnel. Set
+`dns.ca_cert` for a private CA. With `resolver = "tcp://10.0.0.53:53"`, the
+proxy-to-resolver connection uses plaintext DNS. The client reuses resolver
+connections and forwards each query without caching answers.
 
 ```sh
-hc-client --config client.toml
-# From another terminal
 dig @127.0.0.1 -p 1053 example.org A
 dig @127.0.0.1 -p 1053 example.org AAAA +tcp
 ```
 
-- The default listen address is `127.0.0.1:1053`. To serve a LAN, bind its address and set `allow_clients = ["192.168.20.0/24"]` to the intended source networks. Both transports enforce the list.
-- UDP replies respect the client's EDNS size (512 bytes without EDNS, up to 1232 with EDNS). When a delegation and its glue records do not fit, the reply sets the truncation flag and preserves a matching EDNS Cookie. Clients can retry over TCP on the same port to retrieve the full answer.
-- Each standard, single-question query shares one deadline across proxy selection, pool wait and resolver I/O. When several proxies are eligible, a slow connection attempt leaves time for the next proxy. Exhausted capacity and transport failures yield `SERVFAIL`. Resolver replies, including `NXDOMAIN`, retain their DNS semantics.
-- Reloading the external upstreams file switches new queries to the new proxies and lets current queries finish. Restart the client after changing `[dns]`. Query metrics are available at the existing admin `/metrics` endpoint.
-- To use an OS nameserver that expects port 53, listen on an available local port 53 or point the existing DNS service at port 1053. If the OS resolves names through this listener, configure the CONNECT proxy address as an IP with the appropriate proxy `tls.sni`, or supply a static host mapping for that proxy.
+A successful lookup shows `status: NOERROR` and the local port 1053 as the server.
+To serve a LAN, bind its address and set `dns.allow_clients` to the intended
+CIDRs. The same allowlist applies to UDP and TCP.
+
+<details>
+<summary>DNS limits, error responses, and system resolver setup</summary>
+
+- UDP replies respect the client's EDNS size, from 512 bytes without EDNS up to 1232 bytes. Truncated replies allow a TCP retry on the same port and preserve a matching EDNS Cookie.
+- Each standard single-question query has one deadline across proxy selection, pool wait, and resolver I/O. Capacity and transport failures yield `SERVFAIL`. Resolver responses such as `NXDOMAIN` pass through.
+- A successful upstream reload switches new queries to the new proxies and lets in-flight queries finish. Changes to `[dns]` take effect on restart.
+- System resolvers commonly expect port 53. Bind an available local port 53 or configure the existing DNS service to forward to 1053. If the system itself uses this listener, give the proxy a static host mapping or use its IP address with the correct proxy `tls.sni` to avoid a DNS dependency loop.
+
+</details>
+
+### Transparent Linux gateway
+
+Use `redirect` or `tproxy` to intercept routed TCP traffic from devices without
+application proxy settings. Optional sniffing extracts TLS SNI or the HTTP Host
+while preserving the original bytes. The client supports IPv4 and IPv6,
+self-loop detection, and outbound socket marks on TCP and QUIC.
+
+Start from the [gateway client config](examples/client.toml) and
+[upstream config](examples/upstreams.toml). Set your ingress interfaces and
+upstream addresses. Match the upstream `fwmark` to the gateway's
+`bypass_fwmark`. On a gateway with the required socket and routing privileges,
+start the client with a preview of the automatic firewall rules.
+
+```sh
+hc-client -c examples/client.toml --auto-iptables --iptables-dry-run
+```
+
+The dry run prints the planned firewall commands. To apply them, omit
+`--iptables-dry-run`. Automatic rules intercept non-local inbound TCP in
+`PREROUTING` and support cleanup on graceful exit. TPROXY also uses policy
+routing. See the [reference routing script](examples/linux-routing.sh).
+
+### CONNECT server and upstream routing
+
+Run `hc-server -c examples/server.toml` after setting your credentials and TLS
+certificate paths. The example serves HTTPS on TCP and HTTP/3 on UDP at port
+8443. The HTTPS listener negotiates HTTP/2 or HTTP/1.1 via ALPN. The server
+supports Basic auth, optional mTLS, and destination rules for ports, domains,
+CIDRs, and private addresses. See the [server configuration](examples/server.toml).
+
+The client supports custom CONNECT headers, private CAs, mTLS, and SNI
+overrides per upstream. With multiple proxies, choose `failover`, `round_robin`,
+`least_conn`, or `weighted`. Connection retries and passive failure detection
+can be combined with active `handshake`, `connect`, or `http_get` probes.
+The [upstream example](examples/upstreams.toml) includes pool and health-check settings.
+
+## Docker
+
+Releases provide separate client and server images for Linux amd64 and arm64.
+Set `VERSION` to the image tag (e.g. `0.0.2`). Each release's **Container
+images** section also lists digest-pinned pull commands.
+
+| Role | Configuration on the host | Ports in these examples |
+| --- | --- | --- |
+| Server | Put `server.toml` and its TLS files in `./server-config/`. Set your credentials and make the key readable by UID 65532. | 8443/tcp for HTTPS, 8443/udp for QUIC |
+| Client | Put the [HTTP proxy config](#http-forward-proxy) in `./client-config/`. Bind its HTTP listener to `0.0.0.0:3128`. | 3128/tcp published on host loopback |
+
+On the Docker network below, set the client upstream to `address = "hc-server:8443"`
+and `protocol = "http2"` for the sample TLS server. Match its credentials and set
+`upstreams.tls.sni` to the name on its certificate. For a private CA, mount
+the CA file in the client config directory and set `upstreams.tls.ca_cert` to
+its path inside the container.
+
+If you copied a config that enables file auditing, set `audit.enabled = false`
+for a first run, or set `audit.path = "/var/log/http-connect/audit.jsonl"` and
+add a writable directory mount at `/var/log/http-connect` for that role. Both
+images run as `65532:65532`.
+
+```sh
+VERSION=0.0.2
+docker network create hc-net
+docker run -d --rm --name hc-server --network hc-net \
+  -v "$PWD/server-config:/etc/http-connect:ro" \
+  -p 8443:8443/tcp -p 8443:8443/udp "ghcr.io/tomwei7/hc-server:${VERSION}"
+
+docker run -d --rm --name hc-client --network hc-net \
+  -v "$PWD/client-config:/etc/http-connect:ro" \
+  -p 127.0.0.1:3128:3128/tcp "ghcr.io/tomwei7/hc-client:${VERSION}"
+```
+
+Mounting the configuration directory makes file replacements visible to hot
+reload. Other containers on the same network can reach the HTTP listener
+directly. Use a network shared with trusted services. To stop the example,
+run `docker stop hc-client hc-server` followed by `docker network rm hc-net`.
+
+For DNS, bind the container's DNS listener to a reachable address, set
+`dns.allow_clients`, and publish both UDP and TCP on its port. A transparent
+gateway that manages host rules needs Linux host networking, root in the
+container, and `NET_ADMIN` (`--network host --user 0:0 --cap-add NET_ADMIN`).
+The client image includes `iptables`, `ip6tables`, and `ip`.
+
+## Operations
+
+| Task | Where to look |
+| --- | --- |
+| Inspect or disconnect active connections | Open the embedded dashboard at `http://127.0.0.1:9090/` (client) or `http://127.0.0.1:9091/` (server) by default. |
+| Monitor traffic and upstream health | Scrape `/metrics` on the admin listener for OpenMetrics counters, histograms, and pool statistics. |
+| Reload an external upstream file | The client watches `upstreams_file` by default. Trigger an immediate check with `curl -X POST http://127.0.0.1:9090/api/reload` or send the client `SIGHUP`. |
+| Inspect recent DNS or HTTP events | Enable the event type below, then use the dashboard or `/api/audit/recent?event=dns_query&limit=50`. |
+
+Inline upstreams are static. External upstreams support an optional periodic
+check and a pre-check hook. A failed reload keeps the last working configuration.
 
 ### Audit DNS queries and HTTP proxy requests
 
-Enable either event type in the client configuration. Both default to off. The dashboard retains recent events in memory. Set `audit.enabled` and `audit.path` to also write them to the rotating JSONL file.
+Request auditing is opt-in. The dashboard keeps recent events in memory. To also
+write them to a rotating JSONL file, configure the client as follows.
 
 ```toml
 [audit]
 enabled = true
 path = "./logs/client-audit.jsonl"
+max_size_mb = 100
+max_backups = 5
 
 [audit.dns]
 enabled = true
@@ -200,80 +285,50 @@ enabled = true
 include_path = false
 ```
 
-- Each identifiable DNS question produces one `dns_query` event, including queries that share a resolver connection. The event includes the client, name, type, inbound transport, resolver, selected upstream (the last proxy attempted on connection failure), response code, answer count and truncation flag. The `reason` distinguishes a local timeout from a resolver returning SERVFAIL. A delivery value of `sent` means the local socket accepted the reply. Enabling `include_answer_ips` adds up to eight A/AAAA addresses from the final Answer section, with `answer_ips_omitted` indicating further addresses.
-- Each parsed HTTP proxy request produces one `http_request` event. The method, target, final status code, status source (`origin` or `proxy`) and time to the response headers describe the request. CONNECT records the tunnel handshake. Use the opaque string `request_id`, unique across restarts, to find the associated connection event for the byte counts, lifetime and transfer outcome. A request cancelled before headers has no status code. Enabling `include_path` logs the path of a validated HTTP target. Query strings, headers and payloads are excluded.
-- Filter the dashboard by event type or request `/api/audit/recent?event=dns_query&limit=50` on the admin listener. The filter applies before the limit. The metrics `http_connect_audit_dropped_total` and `http_connect_audit_write_errors_total` report queue drops and failed file writes separately. `http_connect_audit_rotation_errors_total` counts failed rotation attempts. The writer keeps appending to the open file and retries on subsequent events.
-
-### Hot Reload External Upstreams
-```bash
-# Trigger via SIGHUP
-kill -HUP $(pidof hc-client)
-
-# Or trigger via HTTP API
-curl -X POST http://127.0.0.1:9090/api/reload
-```
-
-### Testing
-```bash
-cargo test
-```
+- `dns_query` records the client, question, transport, upstream, resolver, and result. The reason distinguishes a local timeout from a resolver returning `SERVFAIL`. Optional answer logging includes up to eight A/AAAA addresses and flags additional addresses.
+- `http_request` records the method, target, status source, and time to headers. For CONNECT, use `request_id` to match the handshake to connection bytes, lifetime, and outcome. Path logging is optional. Query strings, headers, credentials, and payloads are excluded.
+- The bounded writer rotates by size and reopens on `SIGHUP` for external log rotation. The `http_connect_audit_dropped_total`, `http_connect_audit_write_errors_total`, and `http_connect_audit_rotation_errors_total` counters distinguish queue pressure, write failures, and rotation failures.
 
 ## Development & Release Automation
 
-A `Makefile` and `scripts/release.sh` are provided for day-to-day checks, benchmarks, local packaging, and releases:
+Run the same checks as pull request CI from a Linux checkout with stable Rust,
+rustfmt, Clippy, GNU Make, and Python 3.
 
-```bash
-# Show all available targets and supported variables
-make help
-
-# Run formatting, clippy (-D warnings), and all unit + integration tests
-make ci
-
-# Build optimized release binaries (thin LTO, debuginfo stripped)
-make build-release
-
-# Install hc-client and hc-server (defaults to ~/.local/bin; override with PREFIX=/usr/local)
-make install
-
-# Run multi-protocol throughput benchmark or rootless live Dashboard demo
-make bench
-make demo
-
-# Package release tarball + SHA256 into dist/
-make package
-
-# Run CI, create v0.0.2 on the current commit, and push the tag to publish
-make release-tag VERSION=0.0.2
-
-# Local draft release flow: verify CI, package current host arch, and create a draft
-# GitHub Release (or update a matching draft) via gh without pushing a tag
-make release VERSION=0.0.2
-
-# Preview tag / gh mutation commands without pushing or calling gh create/upload
-# A dry run still performs the CI and packaging steps for the selected command
-DRY_RUN=1 make release-tag VERSION=0.0.2
-DRY_RUN=1 make release VERSION=0.0.2
+```sh
+make ci CARGO_FLAGS=--locked
+make build-release CARGO_FLAGS=--locked
 ```
 
-Git tags of the form `v<SemVer>` supply the release version. Pushing a tag directly,
-such as `v0.0.2-rc.1`, triggers the same workflow. Cargo package publishing is disabled.
-The version used for a release must fit in the 128-character OCI tag limit.
-`make release` updates assets only in a draft for the current commit. When the tag
-is pushed, the workflow publishes the matching draft with the verified archives,
-checksums, and image digests.
+`make ci` runs formatting, Clippy, and the Rust and release-script tests.
+`make demo` starts a local traffic and dashboard demo. Use `make bench` for
+protocol benchmarks or `make help` for all targets.
 
-`make build`, `make build-release`, and `make package` use an explicit `VERSION`, or
-the single release tag at `HEAD`. If several release tags point to that commit, pass
-`VERSION` to select one. An untagged checkout produces `0.0.0-dev+g<short-commit>`.
-To start a new release on an untagged commit, supply `VERSION` explicitly.
-With `SKIP_BUILD=1`, packaging reuses binaries only if both can run on the build host
-and report the selected version. Otherwise it runs Cargo with that version.
-For direct Cargo builds, use `HC_VERSION=0.0.2 cargo build --release --locked` to set
-the CLI version. A plain Cargo build reports `0.0.0-dev`.
+<details>
+<summary>Packaging, versioning, and publishing a release</summary>
 
-GitHub Actions workflows:
-- `.github/workflows/ci.yml`: runs `make fmt-check`, `make lint`, `make test`, and `make build-release` (`--locked`) on pushes and pull requests to `main`.
-- `.github/workflows/release.yml`:
-  - On version tag pushes, it validates the triggering tag, injects its version into both binaries, runs `make ci`, and packages the two static musl targets. It builds the client and server images from those archives, compares the binaries byte for byte, checks their CLI versions and OCI labels on both architectures, and tests a CONNECT tunnel before pushing the two indexes to GHCR. GitHub Release notes contain the digest-pinned pull commands alongside the existing tarballs and `SHA256SUMS`.
-  - Image tags use the exact release version, including prerelease suffixes. SemVer build metadata uses `_` in place of `+` in OCI tags. The publish job uses the repository's `GITHUB_TOKEN` with `packages: write`. On first publication, check the GHCR package visibility and grant read access to the intended users.
-  - Manual `workflow_dispatch` uses the supplied version or `0.0.0-dev+g<short-commit>`. It runs the same build and smoke tests and uploads the tarballs and both OCI image archives as Actions artifacts. Registry and GitHub Release publication are gated on a tag push.
+| Command | Result |
+| --- | --- |
+| `make package` | Writes a release archive and SHA-256 checksum to `dist/`. |
+| `make release VERSION=0.1.0` | Runs CI and packages the host architecture, then creates or updates a matching GitHub draft. |
+| `make release-tag VERSION=0.1.0` | Runs CI and pushes an annotated Git tag, triggering publication of archives and images. |
+
+Tags use `v<SemVer>`. Make builds take an explicit `VERSION` or the single
+release tag at `HEAD`. For multiple tags at one commit, select one explicitly.
+An untagged checkout produces `0.0.0-dev+g<short-commit>`. Direct Cargo builds
+accept `HC_VERSION` and default to `0.0.0-dev`. Cargo package publishing is
+disabled. `SKIP_BUILD=1` reuses host-runnable binaries when both report the
+selected version. Prefix either release command with `DRY_RUN=1` to preview
+publication while still running its local checks.
+
+The tag workflow builds static musl archives and packages the same binaries in
+the images. It verifies the binaries, OCI labels, and a CONNECT tunnel before
+publishing archives, `SHA256SUMS`, and image digests. OCI tags omit the leading
+`v` and map `+` to `_` to fit the registry format. A manual workflow run builds
+and tests artifacts for download. See the [CI workflow](.github/workflows/ci.yml)
+and [release workflow](.github/workflows/release.yml).
+
+</details>
+
+## License
+
+Dual-licensed under MIT or Apache-2.0, as declared in [Cargo.toml](Cargo.toml).
