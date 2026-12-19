@@ -89,6 +89,7 @@ pub struct Metrics {
     pub dns_duration: Histogram,
     pub dns_truncated: Counter,
     pub http_parse_errors: Counter,
+    pub socks5_handshakes: Family<ResultLabels, Counter>,
     pub connections_active: Family<ActiveConnLabels, Gauge>,
     pub connections_total: Family<TotalConnLabels, Counter>,
     pub connection_duration_seconds: Family<DurationLabels, Histogram>,
@@ -237,6 +238,13 @@ impl Metrics {
             audit_dropped_total.clone(),
         );
 
+        let socks5_handshakes = Family::<ResultLabels, Counter>::default();
+        registry.register(
+            "http_connect_socks5_handshakes",
+            "SOCKS5 client handshakes by result before upstream selection",
+            socks5_handshakes.clone(),
+        );
+
         let http_parse_errors = Counter::default();
         registry.register(
             "http_connect_http_proxy_parse_errors",
@@ -294,6 +302,7 @@ impl Metrics {
             dns_duration,
             dns_truncated,
             http_parse_errors,
+            socks5_handshakes,
             connections_active,
             connections_total,
             connection_duration_seconds,

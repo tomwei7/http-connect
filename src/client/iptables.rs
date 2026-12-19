@@ -94,7 +94,7 @@ pub fn build_plan(cfg: &IptablesConfig, inbounds: &[InboundConfig]) -> Result<Ip
     let mut v6_tproxy: Option<SocketAddr> = None;
 
     for inbound in inbounds {
-        if inbound.mode != InboundMode::Http && inbound.listen.port() == 0 {
+        if inbound.mode.is_transparent() && inbound.listen.port() == 0 {
             return Err(Error::Iptables(format!(
                 "inbound '{}' cannot use ephemeral port 0 when automatic iptables is enabled",
                 inbound.name
@@ -111,7 +111,7 @@ pub fn build_plan(cfg: &IptablesConfig, inbounds: &[InboundConfig]) -> Result<Ip
         }
 
         match (inbound.mode, inbound.listen) {
-            (InboundMode::Http, _) => continue,
+            (InboundMode::Http | InboundMode::Socks5, _) => continue,
             (InboundMode::Redirect, addr @ SocketAddr::V4(_)) => {
                 if v4_redirect.is_none() {
                     v4_redirect = Some(addr);
@@ -621,7 +621,7 @@ pub struct IptablesGuard {
 
 impl IptablesGuard {
     pub fn install(cfg: &IptablesConfig, inbounds: &[InboundConfig]) -> Result<Option<Self>> {
-        if !cfg.enabled || inbounds.iter().all(|i| i.mode == InboundMode::Http) {
+        if !cfg.enabled || !inbounds.iter().any(|i| i.mode.is_transparent()) {
             return Ok(None);
         }
         let plan = build_plan(cfg, inbounds)?;
@@ -746,6 +746,7 @@ mod tests {
             listen: listen.parse().unwrap(),
             reuse_port: false,
             ipv6_only: true,
+            socks5: None,
             sniff: SniffConfig::default(),
         }
     }
@@ -839,6 +840,25 @@ mod tests {
                 .iter()
                 .any(|l| l == "iptables -t mangle -X HTTP_CONNECT_DIVERT")
         );
+    }
+
+    #[test]
+    fn explicit_proxy_listeners_do_not_change_transparent_rules() {
+        let cfg = IptablesConfig {
+            enabled: true,
+            dry_run: true,
+            ..IptablesConfig::default()
+        };
+        let mut listeners = vec![
+            sample_inbound(InboundMode::Http, "127.0.0.1:3128"),
+            sample_inbound(InboundMode::Socks5, "127.0.0.1:0"),
+        ];
+        assert!(IptablesGuard::install(&cfg, &listeners).unwrap().is_none());
+        listeners.push(sample_inbound(InboundMode::Tproxy, "0.0.0.0:12345"));
+        let only_transparent = build_plan(&cfg, &listeners[2..]).unwrap();
+        let mixed = build_plan(&cfg, &listeners).unwrap();
+        assert_eq!(mixed.setup, only_transparent.setup);
+        assert_eq!(mixed.cleanup, only_transparent.cleanup);
     }
 
     #[test]

@@ -147,14 +147,20 @@ impl Default for IptablesConfig {
 #[serde(rename_all = "lowercase")]
 pub enum InboundMode {
     Http,
+    Socks5,
     Redirect,
     Tproxy,
 }
 
 impl InboundMode {
+    pub fn is_transparent(self) -> bool {
+        matches!(self, Self::Redirect | Self::Tproxy)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             InboundMode::Http => "http",
+            InboundMode::Socks5 => "socks5",
             InboundMode::Redirect => "redirect",
             InboundMode::Tproxy => "tproxy",
         }
@@ -172,6 +178,79 @@ pub struct InboundConfig {
     pub ipv6_only: bool,
     #[serde(default)]
     pub sniff: SniffConfig,
+    #[serde(default)]
+    pub socks5: Option<Socks5Config>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Socks5Config {
+    #[serde(with = "humantime_serde")]
+    pub handshake_timeout: Duration,
+    pub allow_clients: Vec<ipnet::IpNet>,
+    pub auth: Option<Socks5AuthConfig>,
+}
+
+impl Default for Socks5Config {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(15),
+            allow_clients: Vec::new(),
+            auth: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Socks5AuthConfig {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Socks5AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Socks5AuthConfig([redacted])")
+    }
+}
+
+impl Socks5Config {
+    fn validate(&self, listen: SocketAddr) -> Result<()> {
+        if self.handshake_timeout.is_zero()
+            || std::time::Instant::now()
+                .checked_add(self.handshake_timeout)
+                .is_none()
+        {
+            return Err(Error::Config("invalid socks5.handshake_timeout".into()));
+        }
+        if !crate::target::normalize_socket_addr(listen)
+            .ip()
+            .is_loopback()
+            && self.allow_clients.is_empty()
+        {
+            return Err(Error::Config(
+                "socks5.allow_clients is required for a non-loopback listener".into(),
+            ));
+        }
+        if let Some(auth) = &self.auth
+            && (!(1..=255).contains(&auth.username.len())
+                || !(1..=255).contains(&auth.password.len()))
+        {
+            return Err(Error::Config(
+                "SOCKS5 username and password must each be 1 to 255 bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn permits(&self, peer: SocketAddr) -> bool {
+        let ip = crate::target::normalize_socket_addr(peer).ip();
+        if self.allow_clients.is_empty() {
+            ip.is_loopback()
+        } else {
+            self.allow_clients.iter().any(|net| net.contains(&ip))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -831,6 +910,20 @@ impl ClientConfig {
                     "duplicate inbound listen address '{}'",
                     inbound.listen
                 )));
+            }
+            if inbound.mode == InboundMode::Socks5 {
+                if inbound.sniff.enabled {
+                    return Err(Error::Config("disable sniffing on SOCKS5 inbounds".into()));
+                }
+                inbound
+                    .socks5
+                    .as_ref()
+                    .unwrap_or(&Socks5Config::default())
+                    .validate(inbound.listen)?;
+            } else if inbound.socks5.is_some() {
+                return Err(Error::Config(
+                    "[inbounds.socks5] requires mode = \"socks5\"".into(),
+                ));
             }
             if inbound.mode == InboundMode::Http && inbound.sniff.enabled {
                 return Err(Error::Config(
