@@ -10,8 +10,8 @@ pub mod upstream;
 
 use crate::admin::{AdminState, spawn_admin_server};
 use crate::audit::{AuditEvent, AuditLogger};
-use crate::client::config::{InboundConfig, ResolvedClientConfig};
-use crate::client::inbound::{InboundConnection, InboundListener, http_proxy};
+use crate::client::config::{InboundConfig, InboundMode, ResolvedClientConfig};
+use crate::client::inbound::{InboundConnection, InboundListener, http_proxy, socks5};
 use crate::client::iptables::IptablesGuard;
 use crate::client::reload::UpstreamsReloader;
 use crate::client::sniff::sniff_stream;
@@ -77,7 +77,7 @@ impl ClientRuntime {
             audit.clone(),
         );
 
-        // Bind all configured transparent proxy inbounds BEFORE touching iptables so bind errors
+        // Bind all configured proxy inbounds BEFORE touching iptables so bind errors
         // never leave dangling firewall rules.
         let mut bound_listeners = Vec::with_capacity(cfg.main.inbounds.len());
         let mut bound_inbounds = Vec::with_capacity(cfg.main.inbounds.len());
@@ -192,7 +192,7 @@ impl ClientRuntime {
                                         )
                                         .await
                                     }
-                                    InboundConnection::Http(stream, peer_addr) => {
+                                    InboundConnection::Proxy(stream, peer_addr) => {
                                         let flow = ClientFlow {
                                             request_id: None,
                                             inbound: in_cfg,
@@ -207,7 +207,9 @@ impl ClientRuntime {
                                             metrics,
                                             cancel,
                                         };
-                                        if let Err(error) = http_proxy::serve(stream, flow, children).await {
+                                        if flow.inbound.mode == InboundMode::Socks5 {
+                                            socks5::serve(stream, flow).await;
+                                        } else if let Err(error) = http_proxy::serve(stream, flow, children).await {
                                             tracing::debug!(%peer_addr, %error, "HTTP proxy connection ended");
                                         }
                                     }

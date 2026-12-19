@@ -1,12 +1,12 @@
 # http-connect
 
 Route application traffic and DNS queries through an HTTP CONNECT proxy on Linux.
-`hc-client` gives applications a local HTTP proxy, a DNS listener, or a
+`hc-client` gives applications a local HTTP or SOCKS5 proxy, a DNS listener, or a
 transparent TCP gateway. It handles the upstream protocol, TLS, and credentials.
 Point it at an existing CONNECT proxy or run the included `hc-server`.
 
 ```text
-Application  -- HTTP proxy ---------+
+Application  -- HTTP / SOCKS5 ------+
 Gateway TCP  -- REDIRECT / TPROXY --+--> hc-client -- CONNECT --> upstream proxy --> target
 DNS client   -- UDP or TCP ---------+                 H1/H2/H3    (e.g. hc-server)
 ```
@@ -126,6 +126,59 @@ download. A TCP reset releases the upstream immediately. A client that closes
 only its write side can still read the response until the relay idle timeout.
 
 </details>
+
+### SOCKS5 proxy
+
+With the quick-start server running, stop the previous client and start a
+SOCKS5 listener. Run curl in another terminal.
+
+```sh
+hc-client --mode socks5 --listen 127.0.0.1:1080 \
+  --upstream http://127.0.0.1:8080 --proxy-auth demo:local-demo
+```
+
+```sh
+curl --noproxy '' --proxy socks5h://127.0.0.1:1080 http://127.0.0.1:9091/healthz
+```
+
+For hostnames, curl's `socks5h://` passes the name through the tunnel setup
+for the upstream proxy to resolve. With `socks5://`, curl resolves it locally.
+Neither mode requires a `[dns]` listener. SOCKS5 supports TCP CONNECT to IPv4,
+IPv6 and domain targets. BIND and UDP ASSOCIATE return command unsupported.
+The reply reports `0.0.0.0:0` because HTTP CONNECT omits the remote bind address.
+
+To run both proxies, append this block to the HTTP example's `client.toml`.
+
+```toml
+[[inbounds]]
+name = "local-socks"
+mode = "socks5"
+listen = "127.0.0.1:1080"
+
+[inbounds.socks5]
+handshake_timeout = "15s"
+# allow_clients = ["127.0.0.0/8", "192.168.1.0/24"]
+
+# [inbounds.socks5.auth]
+# username = "local-user"
+# password = "replace-me"
+```
+
+The default 15-second timeout covers method selection, optional authentication
+and the CONNECT request. Upstream connection timeouts apply separately.
+Leave sniffing disabled. Only transparent listeners use automatic iptables rules.
+
+An empty `allow_clients` allows only loopback clients. Binding a non-loopback
+address requires an explicit list of allowed client CIDRs in TOML. When set,
+the list replaces the loopback default. Without `[inbounds.socks5.auth]`, any
+allowed client can connect without a password. Enabling the section requires
+both fields (1–255 bytes each) and disables anonymous access. SOCKS5 sends
+credentials in cleartext, so use a trusted network. The upstream always uses
+its own credentials from `--proxy-auth` or `[upstreams.auth]`.
+
+Check `http_connect_socks5_handshakes_total` for negotiation results before
+upstream selection. Rejected handshakes appear as `connection_rejected` audit
+events. Established tunnels use the regular dashboard and connection counters.
 
 ### DNS forwarding
 

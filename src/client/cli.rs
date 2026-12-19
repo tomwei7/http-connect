@@ -13,6 +13,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliInboundMode {
     Http,
+    Socks5,
     Redirect,
     Tproxy,
 }
@@ -20,6 +21,7 @@ pub enum CliInboundMode {
 impl From<CliInboundMode> for InboundMode {
     fn from(m: CliInboundMode) -> Self {
         match m {
+            CliInboundMode::Socks5 => InboundMode::Socks5,
             CliInboundMode::Http => InboundMode::Http,
             CliInboundMode::Redirect => InboundMode::Redirect,
             CliInboundMode::Tproxy => InboundMode::Tproxy,
@@ -50,7 +52,7 @@ impl From<CliProtocol> for UpstreamProtocol {
     }
 }
 
-/// Linux transparent TCP proxy client forwarding traffic via HTTP/1.x, HTTP/2, or HTTP/3 CONNECT.
+/// Linux HTTP, SOCKS5 and transparent TCP proxy client forwarding traffic via HTTP/1.x, HTTP/2, or HTTP/3 CONNECT.
 #[derive(Debug, Parser)]
 #[command(name = "hc-client", version = crate::VERSION, about)]
 pub struct ClientCli {
@@ -78,7 +80,7 @@ pub struct ClientCli {
     #[arg(long = "protocol", value_enum)]
     pub protocol: Option<CliProtocol>,
 
-    /// Quick-start proxy Basic auth (`user:pass`).
+    /// Quick-start upstream proxy Basic auth (`user:pass`).
     #[arg(long = "proxy-auth")]
     pub proxy_auth: Option<String>,
 
@@ -212,6 +214,7 @@ impl ClientCli {
             listen,
             reuse_port: false,
             ipv6_only: false,
+            socks5: None,
             sniff: SniffConfig {
                 enabled: self.sniff,
                 ..SniffConfig::default()

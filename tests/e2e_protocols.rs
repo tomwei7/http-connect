@@ -520,6 +520,7 @@ async fn e2e_multi_upstream_failover_and_sni_sniffing_pipeline() {
         listen: "127.0.0.1:12345".parse().unwrap(),
         reuse_port: false,
         ipv6_only: false,
+        socks5: None,
         sniff: SniffConfig {
             enabled: true,
             timeout: Duration::from_millis(200),

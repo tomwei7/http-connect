@@ -1,5 +1,6 @@
 pub(super) mod http_proxy;
 pub mod redirect;
+pub(super) mod socks5;
 pub mod tproxy;
 
 use crate::client::config::{InboundConfig, InboundMode};
@@ -18,7 +19,7 @@ pub struct AcceptedInbound {
 
 pub(super) enum InboundConnection {
     Transparent(AcceptedInbound),
-    Http(TcpStream, SocketAddr),
+    Proxy(TcpStream, SocketAddr),
 }
 
 fn bind_tcp_listener(cfg: &InboundConfig) -> Result<TcpListener> {
@@ -45,6 +46,7 @@ fn bind_tcp_listener(cfg: &InboundConfig) -> Result<TcpListener> {
 /// Client TCP listener.
 pub enum InboundListener {
     Http(TcpListener, SocketAddr),
+    Socks5(TcpListener, SocketAddr),
     Redirect(redirect::RedirectListener),
     Tproxy(tproxy::TproxyListener),
 }
@@ -52,10 +54,14 @@ pub enum InboundListener {
 impl InboundListener {
     pub fn bind(cfg: &InboundConfig) -> Result<Self> {
         match cfg.mode {
-            InboundMode::Http => {
+            InboundMode::Http | InboundMode::Socks5 => {
                 let listener = bind_tcp_listener(cfg)?;
                 let addr = listener.local_addr()?;
-                Ok(Self::Http(listener, addr))
+                Ok(if cfg.mode == InboundMode::Http {
+                    Self::Http(listener, addr)
+                } else {
+                    Self::Socks5(listener, addr)
+                })
             }
             InboundMode::Redirect => Ok(Self::Redirect(redirect::RedirectListener::bind(cfg)?)),
             InboundMode::Tproxy => Ok(Self::Tproxy(tproxy::TproxyListener::bind(cfg)?)),
@@ -64,7 +70,7 @@ impl InboundListener {
 
     pub fn local_addr(&self) -> SocketAddr {
         match self {
-            Self::Http(_, addr) => *addr,
+            Self::Http(_, addr) | Self::Socks5(_, addr) => *addr,
             Self::Redirect(l) => l.local_addr(),
             Self::Tproxy(l) => l.local_addr(),
         }
@@ -73,6 +79,7 @@ impl InboundListener {
     pub fn mode(&self) -> InboundMode {
         match self {
             Self::Http(..) => InboundMode::Http,
+            Self::Socks5(..) => InboundMode::Socks5,
             Self::Redirect(_) => InboundMode::Redirect,
             Self::Tproxy(_) => InboundMode::Tproxy,
         }
@@ -83,17 +90,17 @@ impl InboundListener {
         match self {
             Self::Redirect(l) => l.accept().await,
             Self::Tproxy(l) => l.accept().await,
-            Self::Http(..) => Err(Error::Config(
-                "HTTP inbounds have per-request destinations".into(),
+            Self::Http(..) | Self::Socks5(..) => Err(Error::Config(
+                "Explicit proxies receive destinations from clients".into(),
             )),
         }
     }
 
     pub(super) async fn accept_connection(&self) -> Result<InboundConnection> {
         match self {
-            Self::Http(listener, _) => {
+            Self::Http(listener, _) | Self::Socks5(listener, _) => {
                 let (stream, peer) = listener.accept().await?;
-                Ok(InboundConnection::Http(stream, peer))
+                Ok(InboundConnection::Proxy(stream, peer))
             }
             _ => self.accept().await.map(InboundConnection::Transparent),
         }
